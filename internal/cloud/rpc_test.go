@@ -5,9 +5,13 @@ import (
 	"crypto/hmac"
 	"crypto/sha1"
 	"encoding/base64"
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -71,5 +75,49 @@ func TestRPCDoesNotRetryMutatingActions(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("mutating RPC was retried %d times", calls)
+	}
+}
+
+// dnsTimeout mirrors the lookup failure Docker's embedded resolver reports
+// when its upstream does not answer.
+func dnsTimeout(*http.Request) (*http.Response, error) {
+	return nil, &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "i/o timeout", Name: "ecs.cn-hongkong.aliyuncs.com", Server: "127.0.0.11:53", IsTimeout: true}}
+}
+
+func TestRPCTransportErrorOmitsSignedQuery(t *testing.T) {
+	client := &RPCClient{Endpoint: "https://ecs.cn-hongkong.aliyuncs.com/", Version: "2014-05-26", AccessKey: "LTAIexampleKEY", Secret: "SECRET", HTTPClient: &http.Client{Transport: permissionTestTransport(dnsTimeout)}}
+	_, err := client.callOnce(context.Background(), "DescribeInstances", map[string]string{"RegionId": "cn-hongkong"})
+	if err == nil {
+		t.Fatal("expected a transport error")
+	}
+	message := err.Error()
+	for _, leaked := range []string{"LTAIexampleKEY", "AccessKeyId", "Signature"} {
+		if strings.Contains(message, leaked) {
+			t.Fatalf("transport error leaks %q: %s", leaked, message)
+		}
+	}
+	if !strings.Contains(message, "https://ecs.cn-hongkong.aliyuncs.com/") || !strings.Contains(message, "i/o timeout") {
+		t.Fatalf("transport error lost its endpoint or cause: %s", message)
+	}
+	var dnsErr *net.DNSError
+	if !errors.As(err, &dnsErr) || !dnsErr.IsTimeout {
+		t.Fatalf("redaction dropped the wrapped DNS error: %v", err)
+	}
+}
+
+func TestIsCredentialErrorIgnoresTransportErrors(t *testing.T) {
+	signedURL := "https://ecs.cn-hongkong.aliyuncs.com/?AccessKeyId=LTAIexampleKEY&Action=DescribeInstances&Signature=abc%3D"
+	transportErr := &url.Error{Op: "Get", URL: signedURL, Err: &net.DNSError{Err: "i/o timeout", Name: "ecs.cn-hongkong.aliyuncs.com", Server: "127.0.0.11:53", IsTimeout: true}}
+	if IsCredentialError(transportErr) {
+		t.Fatalf("DNS timeout was classified as a credential error: %v", transportErr)
+	}
+	if IsCredentialError(fmt.Errorf("describe instance: %w", transportErr)) {
+		t.Fatal("wrapped DNS timeout was classified as a credential error")
+	}
+	if !IsCredentialError(&APIError{Code: "InvalidAccessKeyId.NotFound", HTTPStatus: 404}) {
+		t.Fatal("invalid AccessKey API error was not classified as a credential error")
+	}
+	if !IsCredentialError(errors.New("SignatureDoesNotMatch: specified signature is not matched")) {
+		t.Fatal("plain signature error no longer matches the message fallback")
 	}
 }

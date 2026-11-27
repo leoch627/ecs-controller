@@ -5,6 +5,11 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:43211:8080"
+    # Resolve cloud API hosts through fixed public resolvers instead of the
+    # host's upstream, whose lookups have timed out and stalled monitoring.
+    dns:
+      - 8.8.8.8
+      - 8.8.4.4
     volumes:
       - controller_data:/var/lib/ecs-controller
       - update_state:/var/lib/ecs-controller/update

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
@@ -103,7 +104,7 @@ func (c *RPCClient) callOnce(ctx context.Context, action string, params map[stri
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, redactURLError(err, c.Endpoint)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
@@ -165,8 +166,28 @@ func IsCredentialError(err error) bool {
 		return strings.Contains(code, "accesskey") || strings.Contains(code, "signature") || strings.Contains(code, "forbidden") || strings.Contains(code, "unauthorized") || strings.Contains(code, "invalidaccess") ||
 			strings.Contains(code, "unrecognizedclient") || strings.Contains(code, "invalidclienttokenid")
 	}
+	// DNS, TCP, TLS and timeout failures never reached the provider, so they
+	// say nothing about the credentials. Their text may still carry a signed
+	// URL, which would otherwise match the keywords below.
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return false
+	}
 	message := strings.ToLower(err.Error())
 	return strings.Contains(message, "accesskey") || strings.Contains(message, "signature") || strings.Contains(message, "unauthorized")
+}
+
+// redactURLError replaces the signed request URL in a transport error with the
+// bare endpoint. The query string carries AccessKeyId and Signature, and these
+// errors end up in logs, the dashboard and Telegram alerts.
+func redactURLError(err error, endpoint string) error {
+	var urlErr *url.Error
+	if !errors.As(err, &urlErr) {
+		return err
+	}
+	redacted := *urlErr
+	redacted.URL = endpoint
+	return &redacted
 }
 
 func (e *APIError) Error() string {
