@@ -248,6 +248,39 @@ func TestUpsertAccountUpdatesRuntimeState(t *testing.T) {
 	}
 }
 
+func TestBlockCurrentlyStoppedInstancesSkipsTrafficProtectionStops(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	accounts := []app.Account{
+		{AccessKeyID: "ak1", AccessKeySecret: "sk", RegionID: "cn-test", GroupKey: "g1", InstanceID: "i-manual", InstanceStatus: "Stopped"},
+		{AccessKeyID: "ak2", AccessKeySecret: "sk", RegionID: "cn-test", GroupKey: "g2", InstanceID: "i-traffic", InstanceStatus: "Stopped", ScheduleBlockedByTraffic: true},
+		{AccessKeyID: "ak3", AccessKeySecret: "sk", RegionID: "cn-test", GroupKey: "g3", InstanceID: "i-running", InstanceStatus: "Running"},
+	}
+	for _, account := range accounts {
+		if err := s.UpsertAccount(account); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.BlockCurrentlyStoppedInstances(); err != nil {
+		t.Fatal(err)
+	}
+	items, err := s.LoadAccounts(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocked := map[string]bool{}
+	for _, item := range items {
+		blocked[item.InstanceID] = item.AutoStartBlocked
+	}
+	// A traffic-protection stop must stay eligible for the monthly auto-start.
+	if want := map[string]bool{"i-manual": true, "i-traffic": false, "i-running": false}; fmt.Sprint(blocked) != fmt.Sprint(want) {
+		t.Fatalf("auto_start_blocked = %v, want %v", blocked, want)
+	}
+}
+
 func TestDisablingScheduledStopClearsItsAutomationBlock(t *testing.T) {
 	s, err := Open(t.TempDir())
 	if err != nil {
