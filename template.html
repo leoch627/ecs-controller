@@ -9049,8 +9049,6 @@
                     onUnauthorized: () => { isAdmin.value = false; },
                     onReset: () => Vue.nextTick(() => { if (logViewport.value) logViewport.value.scrollTop = 0; })
                 });
-                const fetchLogs = () => logView.refresh();
-                const clearLogs = () => logView.clearSelected();
                 const startLogPolling = () => logView.start();
                 const stopLogPolling = () => logView.stop();
 
@@ -10621,7 +10619,6 @@
                     Unknown: '未知'
                 }[status] || '未知');
 
-                const logTypeLabel = ECSLogView.levelLabel;
 
                 const reloadPage = () => {
                     persistNavigationState();
@@ -10955,7 +10952,6 @@
                     statusClass,
                     statusText,
                     expiryBadge,
-                    logTypeLabel,
                     syncAccount,
                     toasts,
                     getRegionName,
@@ -10981,8 +10977,6 @@
                     sendTestTelegram,
                     sendTestWebhook,
                     DEFAULT_CUSTOM_IMAGE,
-                    fetchLogs,
-                    clearLogs,
                     checkForUpdates,
                     handleUpdateAction,
                     startOnlineUpdate,
