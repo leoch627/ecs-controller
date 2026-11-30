@@ -55,11 +55,10 @@ Environment:
 EOF
 }
 
-no_build=0
 local_build=0
 case "${1:-}" in
     "") ;;
-    --no-build) no_build=1 ;; # Kept for compatibility; only --local-build builds.
+    --no-build) ;; # Kept for compatibility; only --local-build builds.
     --local-build) local_build=1 ;;
     --help|-h) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
