@@ -8148,7 +8148,6 @@
                     if (inst.siteType === 'aws') return inst.publicIpMode === 'eip' ? '静态 IP' : '动态 IP';
                     return inst.publicIpMode === 'eip' ? 'EIP' : 'ECS 公网';
                 };
-                const formatTrafficUsage = (value) => Number(value || 0).toFixed(2).replace(/\.00$/, '');
                 const {
                     itemLabels: billingItemLabels,
                     usagePresentation: billingUsagePresentation
@@ -10924,7 +10923,6 @@
                     formatPublicBandwidth,
                     formatPercent,
                     formatTrafficValue,
-                    formatTrafficUsage,
                     diskUnitText,
                     diskCategoryText,
                     hasTrafficIssue,
