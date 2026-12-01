@@ -108,13 +108,15 @@ token 只用于首次初始化，不是管理员登录密码，也不能用于�
 
 | 想使用的功能 | 额外添加的权限 |
 | --- | --- |
-| 在面板中创建实例，并自动创建网络 | [AliyunVPCFullAccess](https://help.aliyun.com/zh/ram/developer-reference/aliyunvpcfullaccess) |
+| 在面板中创建实例（使用地域的默认 VPC 和交换机，没有时自动创建） | [AliyunVPCFullAccess](https://help.aliyun.com/zh/ram/developer-reference/aliyunvpcfullaccess) |
 | 创建实例时使用 EIP、更换 EIP，或释放实例时清理 EIP | [AliyunEIPFullAccess](https://help.aliyun.com/zh/ram/developer-reference/aliyuneipfullaccess) |
 | 查看余额和消费账单 | [AliyunBSSReadOnlyAccess](https://help.aliyun.com/zh/ram/developer-reference/aliyunbssreadonlyaccess) |
 
 | 创建实例时选择“自定义镜像（OSS 上传导入）” | [AliyunOSSFullAccess](https://help.aliyun.com/zh/ram/developer-reference/aliyunossfullaccess)；首次导入还需要账号下存在 `AliyunECSImageImportDefaultRole` 角色（给子账号加 `AliyunRAMFullAccess` 可自动创建，或在 ECS 控制台“导入镜像”页点一次授权） |
 
 不用对应功能时，可以不添加额外权限。**VPC 权限不包含 EIP 管理权限**，需要单独添加 EIP 权限。创建实例和 EIP 可能产生费用，请按需授权。
+
+在面板中创建实例默认不分配公网 IP，开机后再申请一个 200 Mbps、按流量计费的 EIP 并绑定（可在创建表单里改带宽或改用普通公网 IP）。创建前的预检会确认账号的公网流量已升级为 CDT 计费；导入自定义镜像时还会确认已开通 OSS。没有满足的话，预检会提示先去阿里云控制台处理。
 
 ### 怎么看账号测试结果
 

@@ -7122,11 +7122,16 @@
                             v-model="ecsCreateDraft.publicIpMode"
                             class="glass-select"
                             :options="[
-                                { value: 'ecs_public_ip', label: 'ECS 普通公网 IP' },
-                                { value: 'eip', label: 'EIP 弹性公网 IP' }
+                                { value: 'eip', label: 'EIP 弹性公网 IP（推荐）' },
+                                { value: 'ecs_public_ip', label: 'ECS 普通公网 IP' }
                             ]"
                         />
-                        <p class="mt-2 text-xs text-slate-500">EIP 支持后续一键更换 IP；停机不释放，释放 ECS 时自动释放系统创建的 EIP。</p>
+                        <p class="mt-2 text-xs text-slate-500">EIP：实例创建时不分配公网 IP，开机后再申请按流量计费的 EIP 并绑定。支持后续一键更换 IP；停机不释放，释放 ECS 时自动释放系统创建的 EIP。</p>
+                    </div>
+                    <div>
+                        <label class="field-label">公网带宽峰值（Mbps）</label>
+                        <input v-model.number="ecsCreateDraft.internetMaxBandwidthOut" type="number" min="1" max="200" class="glass-input" placeholder="200">
+                        <p class="mt-2 text-xs text-slate-500">按使用流量计费，带宽只是峰值上限。EIP 最高 200 Mbps，普通公网 IP 最高 100 Mbps。</p>
                     </div>
                     <div>
                         <label class="field-label">硬盘类型</label>
@@ -7172,7 +7177,7 @@
                             <div><span>公网计费</span><strong>按使用流量计费</strong></div>
                             <div><span>公网 IP 类型</span><strong>{{ ecsCreatePreview.summary.publicIpModeLabel }}</strong></div>
                             <div><span>流量抵扣服务</span><strong>兼容方式创建</strong></div>
-	                            <div><span>公网带宽峰值</span><strong>{{ ecsCreatePreview.summary.internetMaxBandwidthOut }} Mbps起自动降级</strong></div>
+	                            <div><span>公网带宽峰值</span><strong>{{ ecsCreatePreview.summary.internetMaxBandwidthOut }} Mbps</strong></div>
 	                            <div><span>系统盘</span><strong>{{ ecsCreatePreview.summary.systemDisk.size }} GB / {{ diskCategoryText(ecsCreatePreview.summary.systemDisk.category) }}</strong></div>
 	                            <div><span>系统盘范围</span><strong>{{ ecsCreatePreview.summary.systemDisk.min }} - {{ ecsCreatePreview.summary.systemDisk.max }} {{ diskUnitText(ecsCreatePreview.summary.systemDisk.unit) }}</strong></div>
 	                            <div><span>文件备份</span><strong>{{ ecsCreatePreview.summary.backupEnabled ? '启用' : '不启用' }}</strong></div>
@@ -7183,8 +7188,8 @@
                     <div class="summary-block">
                         <h4>自动网络配置</h4>
                         <div class="summary-list">
-                            <div><span>专有网络</span><strong>{{ ecsCreatePreview.summary.network.vpc.name }} / {{ ecsCreatePreview.summary.network.vpc.cidr }}</strong></div>
-                            <div><span>交换机</span><strong>{{ ecsCreatePreview.summary.network.vswitch.name }} / {{ ecsCreatePreview.summary.network.vswitch.cidr }}</strong></div>
+                            <div><span>专有网络</span><strong>{{ ecsCreatePreview.summary.network.vpc.name }}</strong></div>
+                            <div><span>交换机</span><strong>{{ ecsCreatePreview.summary.network.vswitch.name }}</strong></div>
                             <div><span>安全组</span><strong>{{ ecsCreatePreview.summary.network.securityGroup.name }}</strong></div>
                             <div><span>安全组规则</span><strong>{{ ecsCreatePreview.summary.network.securityGroup.rules.join('；') }}</strong></div>
                         </div>
@@ -7807,7 +7812,8 @@
                     customImagePassword: DEFAULT_CUSTOM_IMAGE.password,
                     systemDiskSize: 20,
                     systemDiskCategory: 'cloud_essd_entry',
-                    publicIpMode: 'ecs_public_ip',
+                    publicIpMode: 'eip',
+                    internetMaxBandwidthOut: 200,
                     instanceName: `launch-${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '').slice(0, 12)}`
                 });
 

@@ -54,6 +54,12 @@ func (c *OSSClient) bucketOwned(ctx context.Context, bucket string) bool {
 	return c.do(ctx, http.MethodHead, bucket, "", nil, nil, 0) == nil
 }
 
+// CheckService lists the account's buckets, which fails when OSS has not been
+// activated for the account or the AccessKey may not use it.
+func (c *OSSClient) CheckService(ctx context.Context) error {
+	return c.do(ctx, http.MethodGet, "", "", nil, nil, 0)
+}
+
 func (c *OSSClient) PutObject(ctx context.Context, bucket, key string, body io.Reader, size int64) error {
 	return c.do(ctx, http.MethodPut, bucket, key, map[string]string{"Content-Type": "application/octet-stream"}, body, size)
 }
@@ -71,8 +77,15 @@ func (c *OSSClient) do(ctx context.Context, method, bucket, key string, headers 
 		return fmt.Errorf("oss client is not configured")
 	}
 	target := "https://" + bucket + ".oss-" + c.Region + ".aliyuncs.com/" + ossEscapePath(key)
+	if bucket == "" {
+		// Service-level request (ListBuckets).
+		target = "https://oss-" + c.Region + ".aliyuncs.com/"
+	}
 	if c.Endpoint != "" {
 		target = strings.TrimRight(c.Endpoint, "/") + "/" + bucket + "/" + ossEscapePath(key)
+		if bucket == "" {
+			target = strings.TrimRight(c.Endpoint, "/") + "/"
+		}
 	}
 	if body == nil {
 		body = http.NoBody
@@ -129,9 +142,13 @@ func (c *OSSClient) sign(req *http.Request, bucket, key string, now time.Time) {
 	for _, name := range names {
 		canonicalHeaders.WriteString(name + ":" + strings.TrimSpace(req.Header.Get(name)) + "\n")
 	}
+	resource := "/" + bucket + "/" + key
+	if bucket == "" {
+		resource = "/"
+	}
 	canonicalRequest := strings.Join([]string{
 		req.Method,
-		ossEscapePath("/" + bucket + "/" + key),
+		ossEscapePath(resource),
 		ossCanonicalQuery(req.URL.RawQuery),
 		canonicalHeaders.String(),
 		"", // no additional signed headers

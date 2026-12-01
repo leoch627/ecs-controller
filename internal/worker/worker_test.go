@@ -188,7 +188,9 @@ func TestCreateTaskCompensatesAfterEIPFailure(t *testing.T) {
 	if err := w.execute(context.Background(), job); err == nil {
 		t.Fatal("expected create failure")
 	}
-	if fake.deleted != 1 || fake.unassociated != 1 || fake.released != 1 || fake.cleaned != 1 {
+	// The region's default network is shared with later creations, so the
+	// rollback must leave it in place.
+	if fake.deleted != 1 || fake.unassociated != 1 || fake.released != 1 || fake.cleaned != 0 {
 		t.Fatalf("compensation counts: %#v", fake)
 	}
 	task, _ := s.GetTask("task-1")

@@ -991,7 +991,9 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, data map[string
 	}
 	publicMode := stringValue(data["publicIpMode"])
 	if publicMode == "" {
-		publicMode = "ecs_public_ip"
+		// Like a console launch without a public IP followed by binding an
+		// EIP: the address can be replaced later and outlives a stop.
+		publicMode = "eip"
 	}
 	if publicMode != "ecs_public_ip" && publicMode != "eip" {
 		s.error(w, 400, "公网 IP 类型无效")
@@ -1007,12 +1009,15 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, data map[string
 		diskCategory = "cloud_essd_entry"
 	}
 	diskSize := number(data["systemDiskSize"], 20)
-	bandwidth := number(data["internetMaxBandwidthOut"], 10)
+	bandwidth := number(data["internetMaxBandwidthOut"], maxCreateBandwidth)
 	if diskSize <= 0 {
 		diskSize = 20
 	}
 	if bandwidth < 1 {
 		bandwidth = 1
+	}
+	if bandwidth > maxCreateBandwidth {
+		bandwidth = maxCreateBandwidth
 	}
 	data["accountGroupKey"], data["regionId"], data["instanceType"], data["osKey"] = groupKey, regionID, instanceType, osKey
 	data["instanceName"], data["publicIpMode"], data["systemDiskCategory"], data["systemDiskSize"], data["internetMaxBandwidthOut"] = name, publicMode, diskCategory, diskSize, bandwidth
@@ -1038,6 +1043,11 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, data map[string
 	}
 	osLabel, imageID := osInfo(osKey)
 	warnings := []any{"Go 版本已改为异步创建；请确认安全组来源和按量费用后继续"}
+	if publicMode == "ecs_public_ip" && bandwidth > maxECSPublicIPBandwidth {
+		warnings = append(warnings, fmt.Sprintf("ECS 普通公网 IP 按流量计费最高 %d Mbps，已从 %d Mbps 调整为 %d Mbps；需要更高带宽请选 EIP", maxECSPublicIPBandwidth, bandwidth, maxECSPublicIPBandwidth))
+		bandwidth = maxECSPublicIPBandwidth
+		data["internetMaxBandwidthOut"] = bandwidth
+	}
 	customImage := osKey == customImageOSKey
 	customURL := strings.TrimSpace(stringValue(data["customImageUrl"]))
 	customName := ""
@@ -1196,6 +1206,16 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, data map[string
 			s.error(w, 400, "当前规格没有可用系统盘类型")
 			return
 		}
+		if readiness, ok := previewClient.(cloud.ReadinessClient); ok {
+			blocker, notes := accountReadiness(r.Context(), readiness, regionID, customImage && imageID == "")
+			if blocker != "" {
+				s.error(w, 400, blocker)
+				return
+			}
+			for _, note := range notes {
+				warnings = append(warnings, note)
+			}
+		}
 	} else if stringValue(data["imageId"]) != "" && !customImage {
 		imageID = stringValue(data["imageId"])
 	}
@@ -1205,7 +1225,7 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, data map[string
 	s.previews[id] = data
 	s.mu.Unlock()
 	minDisk, maxDisk := number(data["systemDiskMin"], 20), number(data["systemDiskMax"], 32768)
-	summary := map[string]any{"account": map[string]any{"label": group.Remark, "groupKey": group.GroupKey, "accessKeyId": maskAccessKey(group.AccessKeyID)}, "regionId": data["regionId"], "zoneId": data["zoneId"], "instanceType": instanceType, "instanceName": name, "osKey": osKey, "osLabel": osLabel, "imageId": imageID, "customImage": customImage, "loginUser": loginUser(osKey), "loginPort": loginPort, "clientCidrIp": data["clientCidrIp"], "systemDisk": map[string]any{"category": diskCategory, "size": diskSize, "min": minDisk, "max": maxDisk, "unit": "GB"}, "network": map[string]any{"vpc": map[string]any{"name": "ecs-controller", "cidr": "192.168.0.0/16"}, "vswitch": map[string]any{"name": "ecs-controller", "cidr": "192.168.0.0/24"}, "securityGroup": map[string]any{"name": "ecs-controller", "cidr": "0.0.0.0/0", "rules": []string{"全部协议 全部端口 / 0.0.0.0/0"}}}, "internetMaxBandwidthOut": bandwidth, "publicIpMode": publicMode, "publicIpModeLabel": map[string]string{"eip": "EIP 弹性公网 IP", "ecs_public_ip": "ECS 普通公网 IP"}[publicMode], "accountGroupKey": groupKey}
+	summary := map[string]any{"account": map[string]any{"label": group.Remark, "groupKey": group.GroupKey, "accessKeyId": maskAccessKey(group.AccessKeyID)}, "regionId": data["regionId"], "zoneId": data["zoneId"], "instanceType": instanceType, "instanceName": name, "osKey": osKey, "osLabel": osLabel, "imageId": imageID, "customImage": customImage, "loginUser": loginUser(osKey), "loginPort": loginPort, "clientCidrIp": data["clientCidrIp"], "systemDisk": map[string]any{"category": diskCategory, "size": diskSize, "min": minDisk, "max": maxDisk, "unit": "GB"}, "network": map[string]any{"vpc": map[string]any{"name": "地域默认 VPC（没有则自动创建）"}, "vswitch": map[string]any{"name": "可用区默认交换机（没有则自动创建）"}, "securityGroup": map[string]any{"name": "ecs-controller", "cidr": "0.0.0.0/0", "rules": []string{"全部协议 全部端口 / 0.0.0.0/0"}}}, "internetMaxBandwidthOut": bandwidth, "publicIpMode": publicMode, "publicIpModeLabel": map[string]string{"eip": "EIP 弹性公网 IP", "ecs_public_ip": "ECS 普通公网 IP"}[publicMode], "accountGroupKey": groupKey}
 	if summary["publicIpModeLabel"] == "" {
 		summary["publicIpModeLabel"] = publicMode
 	}
@@ -1998,6 +2018,42 @@ func randomToken(n int) string {
 func generatePassword() string { return randomToken(12) + "Aa1!" }
 
 const customImageOSKey = "custom"
+
+// maxCreateBandwidth is the peak bandwidth of a new instance when the form
+// leaves it empty, and the ceiling Alibaba Cloud allows for pay-by-traffic EIPs.
+const maxCreateBandwidth = 200
+
+// maxECSPublicIPBandwidth is the pay-by-traffic ceiling for a public IP that
+// RunInstances assigns, lower than the EIP one.
+const maxECSPublicIPBandwidth = 100
+
+// accountReadiness checks what the console otherwise makes you set up by hand
+// before a launch: internet traffic upgraded to CDT billing and, when an image
+// file has to be imported, OSS. A definite "no" from the cloud blocks the
+// preview; a check that could not run only warns, since it may be a passing
+// network problem.
+func accountReadiness(ctx context.Context, client cloud.ReadinessClient, region string, needsOSS bool) (string, []string) {
+	var notes []string
+	enabled, known, err := client.CDTInternetStatus(ctx)
+	switch {
+	case err == nil && known && !enabled:
+		return "该账号的公网流量还没有升级为 CDT 计费：新实例的流量会按普通价格收费，也用不上 CDT 每月免费额度，面板也读不到账号流量。请先在阿里云「云数据传输 CDT」控制台升级后再创建。", nil
+	case err != nil:
+		notes = append(notes, "无法确认账号是否已升级 CDT（"+err.Error()+"）；未升级时流量按普通价格计费，请到「云数据传输 CDT」控制台确认")
+	case !known:
+		notes = append(notes, "CDT 接口未返回开通状态，请到「云数据传输 CDT」控制台确认公网流量已升级为 CDT 计费")
+	}
+	if needsOSS {
+		if err := client.CheckImageOSS(ctx, region); err != nil {
+			var ossErr *cloud.OSSError
+			if errors.As(err, &ossErr) {
+				return "导入镜像需要先把文件上传到 OSS，但该账号现在用不了 OSS（" + ossErr.Error() + "）。请先在阿里云开通对象存储 OSS；已经开通的话，给这个 AccessKey 加上 AliyunOSSFullAccess 权限。", nil
+			}
+			notes = append(notes, "无法确认 OSS 是否可用（"+err.Error()+"）；导入镜像需要先开通对象存储 OSS")
+		}
+	}
+	return "", notes
+}
 
 func loginUser(osKey string) string {
 	if strings.HasPrefix(strings.ToLower(osKey), "windows") {

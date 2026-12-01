@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestServicePreflightAndEIPRequestSemantics(t *testing.T) {
@@ -603,33 +604,136 @@ func TestAssociateEIPBindsToECSInstance(t *testing.T) {
 	}
 }
 
-func TestPrepareNetworkOpensAllIPv4Ports(t *testing.T) {
-	var rule url.Values
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		var response any = map[string]any{}
-		switch q.Get("Action") {
-		case "CreateVpc":
-			response = map[string]any{"VpcId": "vpc-1"}
-		case "DescribeVpcs":
-			response = map[string]any{"Vpcs": map[string]any{"Vpc": []any{map[string]any{"VpcId": "vpc-1", "Status": "Available"}}}}
-		case "CreateVSwitch":
-			response = map[string]any{"VSwitchId": "vsw-1"}
-		case "CreateSecurityGroup":
-			response = map[string]any{"SecurityGroupId": "sg-1"}
-		case "AuthorizeSecurityGroup":
-			rule = q
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(response)
-	}))
-	defer server.Close()
-	client := &RPCClient{HTTPClient: server.Client(), Endpoint: server.URL, Version: "2014-05-26", Product: "Ecs", AccessKey: "ak", Secret: "sk"}
-	service := &Service{ECS: client, VPC: client}
-	if _, _, sg, err := service.PrepareNetworkForPort(context.Background(), "cn-test", "192.168.0.0/16", "zone-a", "192.0.2.10/32", 22); err != nil || sg != "sg-1" {
-		t.Fatalf("prepare network: sg=%q err=%v", sg, err)
+// fakeNetworkCloud models the VPC and security group APIs. A created VPC or
+// vSwitch reports Pending for its first status query, and CreateDefaultVSwitch
+// fails with IncorrectVpcStatus while the VPC is still Pending, as Alibaba
+// Cloud does.
+type fakeNetworkCloud struct {
+	mu          sync.Mutex
+	vpcs        []map[string]any
+	vswitches   []map[string]any
+	groups      []map[string]any
+	pendingLeft map[string]int
+	actions     []string
+	rule        url.Values
+}
+
+func (f *fakeNetworkCloud) status(id string) string {
+	if f.pendingLeft[id] > 0 {
+		f.pendingLeft[id]--
+		return "Pending"
 	}
-	if rule.Get("IpProtocol") != "all" || rule.Get("PortRange") != "-1/-1" || rule.Get("SourceCidrIp") != "0.0.0.0/0" {
+	return "Available"
+}
+
+func (f *fakeNetworkCloud) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	q := r.URL.Query()
+	action := q.Get("Action")
+	f.actions = append(f.actions, action)
+	var response any = map[string]any{}
+	withStatus := func(items []map[string]any, idKey, id string) []any {
+		out := []any{}
+		for _, item := range items {
+			if id != "" && item[idKey] != id {
+				continue
+			}
+			copied := map[string]any{}
+			for k, v := range item {
+				copied[k] = v
+			}
+			copied["Status"] = f.status(item[idKey].(string))
+			out = append(out, copied)
+		}
+		return out
+	}
+	switch action {
+	case "DescribeVpcs":
+		response = map[string]any{"Vpcs": map[string]any{"Vpc": withStatus(f.vpcs, "VpcId", q.Get("VpcId"))}}
+	case "CreateDefaultVpc":
+		f.vpcs = append(f.vpcs, map[string]any{"VpcId": "vpc-default", "IsDefault": true})
+		f.pendingLeft["vpc-default"] = 2
+		response = map[string]any{"VpcId": "vpc-default"}
+	case "DescribeVSwitches":
+		items := []map[string]any{}
+		for _, vswitch := range f.vswitches {
+			if (q.Get("VpcId") == "" || vswitch["VpcId"] == q.Get("VpcId")) && (q.Get("ZoneId") == "" || vswitch["ZoneId"] == q.Get("ZoneId")) {
+				items = append(items, vswitch)
+			}
+		}
+		response = map[string]any{"VSwitches": map[string]any{"VSwitch": withStatus(items, "VSwitchId", q.Get("VSwitchId"))}}
+	case "CreateDefaultVSwitch":
+		if f.pendingLeft["vpc-default"] > 0 {
+			w.WriteHeader(400)
+			_ = json.NewEncoder(w).Encode(map[string]any{"Code": "IncorrectVpcStatus", "Message": "Current VPC status does not support this operation."})
+			return
+		}
+		f.vswitches = append(f.vswitches, map[string]any{"VSwitchId": "vsw-default", "VpcId": "vpc-default", "ZoneId": q.Get("ZoneId"), "IsDefault": true})
+		f.pendingLeft["vsw-default"] = 1
+		response = map[string]any{"VSwitchId": "vsw-default"}
+	case "DescribeSecurityGroups":
+		response = map[string]any{"SecurityGroups": map[string]any{"SecurityGroup": withStatus(f.groups, "SecurityGroupId", "")}}
+	case "CreateSecurityGroup":
+		f.groups = append(f.groups, map[string]any{"SecurityGroupId": "sg-new", "SecurityGroupName": q.Get("SecurityGroupName")})
+		response = map[string]any{"SecurityGroupId": "sg-new"}
+	case "AuthorizeSecurityGroup":
+		f.rule = q
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(response)
+}
+
+func (f *fakeNetworkCloud) service(t *testing.T) *Service {
+	server := httptest.NewServer(f)
+	t.Cleanup(server.Close)
+	client := &RPCClient{HTTPClient: server.Client(), Endpoint: server.URL, Version: "2014-05-26", Product: "Ecs", AccessKey: "ak", Secret: "sk"}
+	return &Service{ECS: client, VPC: client, NetworkPollInterval: time.Millisecond}
+}
+
+func (f *fakeNetworkCloud) called(action string) bool {
+	for _, item := range f.actions {
+		if item == action {
+			return true
+		}
+	}
+	return false
+}
+
+func TestPrepareNetworkCreatesDefaultNetworkAndWaitsUntilReady(t *testing.T) {
+	cloud := &fakeNetworkCloud{pendingLeft: map[string]int{}}
+	service := cloud.service(t)
+	vpc, vswitch, sg, err := service.PrepareNetworkForPort(context.Background(), "cn-test", "192.168.0.0/16", "zone-a", "192.0.2.10/32", 22)
+	if err != nil || vpc != "vpc-default" || vswitch != "vsw-default" || sg != "sg-new" {
+		t.Fatalf("prepare network: vpc=%q vswitch=%q sg=%q err=%v (actions %v)", vpc, vswitch, sg, err, cloud.actions)
+	}
+	if cloud.called("CreateVpc") || cloud.called("CreateVSwitch") {
+		t.Fatalf("created a non-default network: %v", cloud.actions)
+	}
+	if rule := cloud.rule; rule.Get("IpProtocol") != "all" || rule.Get("PortRange") != "-1/-1" || rule.Get("SourceCidrIp") != "0.0.0.0/0" {
 		t.Fatalf("unexpected security group rule: %v", rule)
+	}
+}
+
+func TestPrepareNetworkReusesExistingDefaultNetwork(t *testing.T) {
+	cloud := &fakeNetworkCloud{
+		pendingLeft: map[string]int{},
+		vpcs:        []map[string]any{{"VpcId": "vpc-other", "IsDefault": false}, {"VpcId": "vpc-default", "IsDefault": true}},
+		vswitches: []map[string]any{
+			{"VSwitchId": "vsw-other-zone", "VpcId": "vpc-default", "ZoneId": "zone-b", "IsDefault": true},
+			{"VSwitchId": "vsw-full", "VpcId": "vpc-default", "ZoneId": "zone-a", "AvailableIpAddressCount": 0},
+			{"VSwitchId": "vsw-default", "VpcId": "vpc-default", "ZoneId": "zone-a", "IsDefault": true, "AvailableIpAddressCount": 200},
+		},
+		groups: []map[string]any{{"SecurityGroupId": "sg-old", "SecurityGroupName": "ecs-controller"}},
+	}
+	service := cloud.service(t)
+	vpc, vswitch, sg, err := service.PrepareNetworkForPort(context.Background(), "cn-test", "192.168.0.0/16", "zone-a", "192.0.2.10/32", 22)
+	if err != nil || vpc != "vpc-default" || vswitch != "vsw-default" || sg != "sg-old" {
+		t.Fatalf("prepare network: vpc=%q vswitch=%q sg=%q err=%v", vpc, vswitch, sg, err)
+	}
+	for _, action := range cloud.actions {
+		if strings.HasPrefix(action, "Create") || action == "AuthorizeSecurityGroup" {
+			t.Fatalf("created %s although the default network exists: %v", action, cloud.actions)
+		}
 	}
 }

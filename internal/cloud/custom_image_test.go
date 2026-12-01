@@ -3,6 +3,7 @@ package cloud
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -186,5 +187,56 @@ func TestDeleteImportedImageRemovesImageAndSnapshotOnlyWhenImported(t *testing.T
 	}
 	if got := strings.Join(calls, "|"); got != "DescribeImages m-1" {
 		t.Fatalf("calls = %s", got)
+	}
+}
+
+func TestCheckImageOSSListsBucketsAtServiceRoot(t *testing.T) {
+	var path, auth string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path, auth = r.URL.Path, r.Header.Get("Authorization")
+		if strings.HasSuffix(r.URL.Path, "/denied/") {
+			w.WriteHeader(403)
+			_, _ = w.Write([]byte(`<Error><Code>UserDisable</Code><Message>UserDisable</Message></Error>`))
+			return
+		}
+		_, _ = w.Write([]byte(`<ListAllMyBucketsResult/>`))
+	}))
+	defer server.Close()
+	service := &Service{ImageOSS: &OSSClient{HTTPClient: server.Client(), AccessKey: "ak", Secret: "sk", Region: "cn-hongkong", Endpoint: server.URL + "/oss"}}
+	if err := service.CheckImageOSS(context.Background(), "cn-hongkong"); err != nil {
+		t.Fatal(err)
+	}
+	// ListBuckets has no bucket: the request goes to the service root.
+	if path != "/oss/" || !strings.HasPrefix(auth, "OSS4-HMAC-SHA256 Credential=ak/") {
+		t.Fatalf("path=%q auth=%q", path, auth)
+	}
+	service.ImageOSS.Endpoint = server.URL + "/denied"
+	var ossErr *OSSError
+	if err := service.CheckImageOSS(context.Background(), "cn-hongkong"); !errors.As(err, &ossErr) || ossErr.Code != "UserDisable" {
+		t.Fatalf("want OSS error, got %v", err)
+	}
+}
+
+func TestCDTInternetStatusReadsEnabled(t *testing.T) {
+	body := `{"Enabled":false,"RequestId":"r"}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("Action") != "GetCdtInternetServiceStatus" {
+			t.Errorf("action=%q", r.URL.Query().Get("Action"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+	service := &Service{CDT: &RPCClient{HTTPClient: server.Client(), Endpoint: server.URL, Version: "2021-08-13", Product: "CDT", AccessKey: "ak", Secret: "sk"}}
+	if enabled, known, err := service.CDTInternetStatus(context.Background()); err != nil || !known || enabled {
+		t.Fatalf("disabled account: enabled=%v known=%v err=%v", enabled, known, err)
+	}
+	body = `{"Enabled":true,"RequestId":"r"}`
+	if enabled, known, err := service.CDTInternetStatus(context.Background()); err != nil || !known || !enabled {
+		t.Fatalf("enabled account: enabled=%v known=%v err=%v", enabled, known, err)
+	}
+	body = `{"RequestId":"r"}`
+	if _, known, err := service.CDTInternetStatus(context.Background()); err != nil || known {
+		t.Fatalf("missing field must be unknown: known=%v err=%v", known, err)
 	}
 }

@@ -299,6 +299,19 @@ func isImportRoleError(err error) bool {
 	return strings.Contains(code, "nosetroletoecsservice") || strings.Contains(code, "importrole")
 }
 
+// CheckImageOSS fails when the account cannot use OSS in the region, so a
+// custom-image launch stops before downloading the image file.
+func (s *Service) CheckImageOSS(ctx context.Context, region string) error {
+	client := s.imageOSS(region)
+	if client.HTTPClient == nil || client.HTTPClient.Timeout == 0 {
+		// The upload client has no overall timeout; a check must not hang.
+		copied := *client
+		copied.HTTPClient = &http.Client{Timeout: 20 * time.Second}
+		client = &copied
+	}
+	return client.CheckService(ctx)
+}
+
 func (s *Service) imageOSS(region string) *OSSClient {
 	if s.ImageOSS != nil {
 		return s.ImageOSS
