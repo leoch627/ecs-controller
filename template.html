@@ -7790,12 +7790,13 @@
                     { value: 'custom', label: '自定义镜像（OSS 上传导入）' }
                 ];
 
-                // Debian 13 minimal (btrfs, ~264 MB qcow2) that boots from a 1 GB disk.
+                // Debian 13 minimal (btrfs, ~264 MB qcow2) that boots from a 1 GB disk,
+                // patched to bring eth0 up with DHCP on every instance type.
                 // The controller logs in once with its default password, repairs the
                 // minimal environment and replaces the password with a random one.
                 const DEFAULT_CUSTOM_IMAGE = {
-                    url: 'https://github.com/ninjayo/debian13-minimal-for1gdisk/releases/download/v1.0/debian-final.qcow2',
-                    name: 'debian13-1g',
+                    url: 'https://github.com/leoch627/ecs-controller/releases/download/image-debian13-1g-eth0-v1/debian13-1g-eth0.qcow2',
+                    name: 'debian13-1g-eth0',
                     password: 'nodeseekdebian13js'
                 };
 

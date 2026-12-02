@@ -54,6 +54,25 @@ func TestCustomImageName(t *testing.T) {
 	}
 }
 
+func TestIsDefaultImageAcceptsPatchedAndOriginal(t *testing.T) {
+	for _, input := range [][2]string{
+		{DefaultImageName, ""},
+		{"", DefaultImageURL},
+		{"debian13-1g", ""},
+		{"", "https://github.com/ninjayo/debian13-minimal-for1gdisk/releases/download/v1.0/debian-final.qcow2"},
+	} {
+		if !IsDefaultImage(input[0], input[1]) {
+			t.Errorf("IsDefaultImage(%q, %q) = false, want true", input[0], input[1])
+		}
+	}
+	if IsDefaultImage("my-image", "https://example.com/debian-final.qcow2") {
+		t.Error("an unrelated image must not get the default image's password")
+	}
+	if DefaultImageName == "debian13-1g" {
+		t.Error("the patched image needs its own name so accounts that imported the original re-import it")
+	}
+}
+
 func TestEnsureCustomImageUploadsImportsAndCleansUp(t *testing.T) {
 	var mu sync.Mutex
 	var calls []string
