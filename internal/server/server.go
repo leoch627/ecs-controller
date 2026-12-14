@@ -877,18 +877,22 @@ func (s *Server) saveConfig(data map[string]any) error {
 		}
 	}
 	if raw, ok := data["Accounts"].([]any); ok {
+		previous, err := s.Store.LoadGroups()
+		if err != nil {
+			return err
+		}
+		before := make(map[string]app.AccountGroup, len(previous))
+		for _, group := range previous {
+			before[group.GroupKey] = group
+		}
 		groups := make([]app.AccountGroup, 0, len(raw))
 		for _, v := range raw {
 			b, _ := json.Marshal(v)
 			var g app.AccountGroup
 			if json.Unmarshal(b, &g) == nil {
 				if g.AccessKeySecret == "********" {
-					if old, _ := s.Store.LoadGroups(); old != nil {
-						for _, o := range old {
-							if o.GroupKey == g.GroupKey {
-								g.AccessKeySecret = o.AccessKeySecret
-							}
-						}
+					if old, ok := before[g.GroupKey]; ok {
+						g.AccessKeySecret = old.AccessKeySecret
 					}
 				}
 				if g.AccessKeyID != "" && g.RegionID != "" {
@@ -904,7 +908,7 @@ func (s *Server) saveConfig(data map[string]any) error {
 		}
 		// SaveGroups fills in derived keys and persists encrypted secrets on a
 		// copy, so reload the canonical groups before applying or syncing them.
-		groups, err := s.Store.LoadGroups()
+		groups, err = s.Store.LoadGroups()
 		if err != nil {
 			return err
 		}
@@ -915,14 +919,64 @@ func (s *Server) saveConfig(data map[string]any) error {
 			if err := s.Store.ApplyGroupSettings(group); err != nil {
 				return err
 			}
-			if s.Cloud != nil || s.CloudFactory != nil {
-				if _, syncErr := s.syncGroup(group.GroupKey); syncErr != nil {
-					s.Store.AddLog("warning", "账号组同步失败: "+syncErr.Error())
+		}
+		if s.Cloud != nil || s.CloudFactory != nil {
+			accounts, err := s.Store.LoadAccounts(false)
+			if err != nil {
+				return err
+			}
+			var stale []app.AccountGroup
+			for _, group := range groups {
+				if groupNeedsSync(group, before, accounts) {
+					stale = append(stale, group)
 				}
 			}
+			s.syncGroupsConcurrently(stale)
 		}
 	}
 	return nil
+}
+
+// saveSyncConcurrency bounds how many account groups a save syncs with the
+// cloud at once.
+const saveSyncConcurrency = 4
+
+// groupNeedsSync reports whether saving the configuration has to fetch the
+// group's instances right away: it is new, its credentials, region or site
+// changed, or no instance of it is known yet. Every other group keeps its
+// instances, gets its settings applied locally, and is refreshed by the
+// periodic inventory reconciliation, so an unrelated save never waits on the
+// cloud for every account.
+func groupNeedsSync(group app.AccountGroup, before map[string]app.AccountGroup, accounts []app.Account) bool {
+	old, existed := before[group.GroupKey]
+	if !existed || old.AccessKeyID != group.AccessKeyID || old.AccessKeySecret != group.AccessKeySecret || old.RegionID != group.RegionID || old.SiteType != group.SiteType {
+		return true
+	}
+	for _, account := range accounts {
+		if account.InstanceID != "" && (account.GroupKey == group.GroupKey || (account.AccessKeyID == group.AccessKeyID && account.RegionID == group.RegionID)) {
+			return false
+		}
+	}
+	return true
+}
+
+// syncGroupsConcurrently syncs the groups in parallel, so one slow provider
+// endpoint holds up a save by its own latency instead of everyone's sum.
+func (s *Server) syncGroupsConcurrently(groups []app.AccountGroup) {
+	slots := make(chan struct{}, saveSyncConcurrency)
+	var wg sync.WaitGroup
+	for _, group := range groups {
+		wg.Add(1)
+		slots <- struct{}{}
+		go func(group app.AccountGroup) {
+			defer wg.Done()
+			defer func() { <-slots }()
+			if _, err := s.syncAccountGroup(group); err != nil {
+				s.Store.AddLog("warning", fmt.Sprintf("账号组同步失败 [%s/%s]: %v", group.Remark, group.RegionID, err))
+			}
+		}(group)
+	}
+	wg.Wait()
 }
 
 func validateAccountRegionUniqueness(raw []any) error {
@@ -1706,6 +1760,12 @@ func (s *Server) syncGroup(groupKey string) (int, error) {
 	if group == nil {
 		return 0, fmt.Errorf("账号组不存在")
 	}
+	return s.syncAccountGroup(*group)
+}
+
+// syncAccountGroup fetches the group's instances from the cloud and reconciles
+// the local records with them.
+func (s *Server) syncAccountGroup(group app.AccountGroup) (int, error) {
 	client := s.Cloud
 	if s.CloudFactory != nil {
 		client = s.CloudFactory(app.Account{AccessKeyID: group.AccessKeyID, AccessKeySecret: group.AccessKeySecret, RegionID: group.RegionID, SiteType: group.SiteType})
@@ -1713,7 +1773,7 @@ func (s *Server) syncGroup(groupKey string) (int, error) {
 	if client == nil {
 		return 0, fmt.Errorf("云客户端未配置")
 	}
-	result, err := inventory.SyncGroup(rctx(), s.Store, *group, client, time.Now(), s.Log.Printf)
+	result, err := inventory.SyncGroup(rctx(), s.Store, group, client, time.Now(), s.Log.Printf)
 	return result.RemoteCount, err
 }
 
