@@ -25,10 +25,33 @@ type sequenceEIPClient struct {
 	issued    map[string]string // allocation ID -> address
 	attached  map[string]bool
 	calls     []string
+	// status is what the cloud reports for the instance; empty is Running.
+	status      string
+	describeErr error
 }
 
 func (f *sequenceEIPClient) record(call string) {
 	f.calls = append(f.calls, call)
+}
+
+func (f *sequenceEIPClient) DescribeInstance(_ context.Context, _, id string) (*cloud.Instance, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.describeErr != nil {
+		return nil, f.describeErr
+	}
+	status := f.status
+	if status == "" {
+		status = "Running"
+	}
+	return &cloud.Instance{ID: id, Status: status}, nil
+}
+
+// setStatus changes what the cloud reports for the instance from now on.
+func (f *sequenceEIPClient) setStatus(status string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.status = status
 }
 
 func (f *sequenceEIPClient) DescribeEIP(_ context.Context, _ string, allocationID string) (*cloud.EIPDetail, error) {
@@ -133,7 +156,7 @@ func ipCheckFixture(t *testing.T, st *store.Store, maxSwaps int, blocked, dead [
 }
 
 func lightsailAccount() app.Account {
-	return app.Account{ID: 1, AccessKeyID: "AKIATEST", AccessKeySecret: "sk", RegionID: "ap-northeast-1", SiteType: cloud.SiteAWS, InstanceID: "i-1", InstanceName: "jp-1", InstanceStatus: "Running", PublicIP: "203.0.113.10", PublicIPMode: "ecs_public_ip"}
+	return app.Account{ID: 1, AccessKeyID: "AKIATEST", AccessKeySecret: "sk", RegionID: "ap-northeast-1", SiteType: cloud.SiteAWS, InstanceID: "i-1", InstanceName: "jp-1", InstanceStatus: "Running", HealthStatus: "ok", LastSeenAt: time.Now().Unix(), PublicIP: "203.0.113.10", PublicIPMode: "ecs_public_ip"}
 }
 
 func waitForSwap(t *testing.T, srv *Server) {

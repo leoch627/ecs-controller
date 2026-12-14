@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/Kori1c/ecs-controller/internal/app"
+	"github.com/Kori1c/ecs-controller/internal/cloud"
 	"github.com/Kori1c/ecs-controller/internal/dns"
 )
 
@@ -128,5 +130,125 @@ func TestIPWatchNeverTouchesExcludedInstances(t *testing.T) {
 	}
 	if err := srv.saveIPCheckConfig(map[string]any{"port": 443, "max_swaps": 3, "auto_exclude": []any{"not-a-key"}}); err == nil {
 		t.Fatal("invalid key accepted")
+	}
+}
+
+func ipWatchLogs(st interface {
+	Logs(string, int) []map[string]any
+}, fragment string) int {
+	count := 0
+	for _, entry := range st.Logs("", 50) {
+		if message, _ := entry["message"].(string); strings.Contains(message, fragment) {
+			count++
+		}
+	}
+	return count
+}
+
+func TestIPWatchHoldsMachinesItCannotTrust(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(*app.Account)
+		reason string
+	}{
+		"dead key":      {func(a *app.Account) { a.ProtectionSuspended, a.ProtectionSuspendReason = true, "credential_invalid" }, "AccessKey 失效"},
+		"status error":  {func(a *app.Account) { a.HealthStatus = "error" }, "读取实例状态失败"},
+		"never checked": {func(a *app.Account) { a.HealthStatus = "Unknown" }, "读取实例状态失败"},
+		"stale status":  {func(a *app.Account) { a.LastSeenAt = time.Now().Add(-3 * time.Hour).Unix() }, "没有从云端确认实例状态"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := &sequenceEIPClient{addresses: []string{"198.51.100.1"}}
+			held := lightsailAccount()
+			tc.change(&held)
+			srv, st := newReplaceIPServer(t, held, fake)
+			healthy := lightsailAccount()
+			healthy.ID, healthy.InstanceID, healthy.InstanceName, healthy.PublicIP = 2, "i-2", "jp-2", "203.0.113.20"
+			if err := st.UpsertAccount(healthy); err != nil {
+				t.Fatal(err)
+			}
+			ipCheckFixture(t, st, 3, []string{"203.0.113.10"}, nil)
+
+			for round := 0; round < 2; round++ {
+				srv.ipWatchRound(context.Background(), srv.ipCheckSettings(), time.Now())
+			}
+
+			if got := fake.joined(); got != "" {
+				t.Fatalf("swapped a machine the panel cannot vouch for: %s", got)
+			}
+			if _, ok := st.IPChecks()[1]; ok {
+				t.Fatal("held machine was checked")
+			}
+			if got := ipWatchLogs(st, tc.reason); got != 1 {
+				t.Fatalf("hold logged %d times over two rounds, want once", got)
+			}
+		})
+	}
+}
+
+func TestIPWatchConfirmsWithTheCloudBeforeSwapping(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status string
+		err    error
+		reason string
+	}{
+		"stopped":  {status: "Stopped", reason: "不在运行中"},
+		"dead key": {err: &cloud.APIError{Code: "InvalidAccessKeyId.NotFound", HTTPStatus: 404}, reason: "AccessKey 无效"},
+		"lookup":   {err: errors.New("dial tcp: i/o timeout"), reason: "无法从云端确认实例状态"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// The stored row still says Running and healthy; the cloud disagrees.
+			fake := &sequenceEIPClient{addresses: []string{"198.51.100.1"}, status: tc.status, describeErr: tc.err}
+			srv, st := newReplaceIPServer(t, lightsailAccount(), fake)
+			healthy := lightsailAccount()
+			healthy.ID, healthy.InstanceID, healthy.InstanceName, healthy.PublicIP = 2, "i-2", "jp-2", "203.0.113.20"
+			if err := st.UpsertAccount(healthy); err != nil {
+				t.Fatal(err)
+			}
+			ipCheckFixture(t, st, 3, []string{"203.0.113.10"}, nil)
+
+			srv.ipWatchRound(context.Background(), srv.ipCheckSettings(), time.Now())
+
+			if got := fake.joined(); got != "" {
+				t.Fatalf("calls=%s", got)
+			}
+			if got := ipWatchLogs(st, tc.reason); got == 0 {
+				t.Fatal("no log explaining why the swap was refused")
+			}
+			account, err := st.Account(1, false)
+			if err != nil || account.PublicIP != "203.0.113.10" {
+				t.Fatalf("account=%+v err=%v", account, err)
+			}
+		})
+	}
+}
+
+func TestIPWatchLoneBlockedMachineNeedsTheProbeToReachAnother(t *testing.T) {
+	fake := &sequenceEIPClient{addresses: []string{"198.51.100.1"}}
+	srv, st := newReplaceIPServer(t, lightsailAccount(), fake)
+	// The other machine never answers the probe, so it proves nothing.
+	other := app.Account{ID: 2, AccessKeyID: "ali", AccessKeySecret: "sk", RegionID: "cn-hongkong", SiteType: "international", InstanceID: "i-2", InstanceStatus: "Running", PublicIP: "203.0.113.20", PublicIPMode: "ecs_public_ip"}
+	if err := st.UpsertAccount(other); err != nil {
+		t.Fatal(err)
+	}
+	ipCheckFixture(t, st, 3, []string{"203.0.113.10", "203.0.113.20"}, nil)
+
+	for round := 0; round < 2; round++ {
+		srv.ipWatchRound(context.Background(), srv.ipCheckSettings(), time.Now())
+	}
+
+	if got := fake.joined(); got != "" {
+		t.Fatalf("swapped although the probe may be the one cut off: %s", got)
+	}
+	if got := ipWatchLogs(st, "确认探测机自身网络正常"); got != 1 {
+		t.Fatalf("lone blocked machine logged %d times over two rounds, want once", got)
+	}
+
+	// Once the probe reaches another machine, the block is real.
+	ipCheckFixture(t, st, 3, []string{"203.0.113.10"}, nil)
+	srv.ipWatchRound(context.Background(), srv.ipCheckSettings(), time.Now())
+	if got := fake.joined(); got != "allocate 198.51.100.1,associate ip-1" {
+		t.Fatalf("calls=%s", got)
+	}
+	if _, ok := st.IPChecks()[2]; ok {
+		t.Fatal("the baseline machine must not get a check record")
 	}
 }

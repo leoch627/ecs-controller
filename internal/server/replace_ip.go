@@ -70,17 +70,24 @@ func (s *Server) replaceIP(w http.ResponseWriter, data map[string]any) {
 		return
 	}
 	if check := s.ipCheckSettings(); check.enabled() {
+		// Report a dead key or a vanished instance now rather than after the
+		// request has been accepted.
+		if failure := confirmInstance(client, a, false); failure != nil {
+			s.ipReplacing.Delete(id)
+			s.error(w, failure.status, failure.message)
+			return
+		}
 		// Swapping until an IP is reachable from mainland China can take several
 		// minutes, far longer than one request may stay open.
 		go func() {
 			defer s.ipReplacing.Delete(id)
-			s.replaceUntilReachable(id, check)
+			s.replaceUntilReachable(id, check, false)
 		}()
 		s.json(w, 202, map[string]any{"success": true, "queued": true, "message": fmt.Sprintf("已开始更换公网 IP。换好后会从国内检测端口 %d，被墙会自动再换，最多 %d 次，结果见日志和通知。", check.Port, check.MaxSwaps)})
 		return
 	}
 	defer s.ipReplacing.Delete(id)
-	swap, failure := s.swapIP(client, a, true)
+	swap, failure := s.swapIP(client, a, true, false)
 	if failure != nil {
 		s.error(w, failure.status, failure.message)
 		return
@@ -88,13 +95,38 @@ func (s *Server) replaceIP(w http.ResponseWriter, data map[string]any) {
 	s.json(w, 200, map[string]any{"success": true, "message": "公网 IP 已更换", "data": map[string]any{"publicIp": swap.NewIP, "publicIpMode": "eip", "eipAllocationId": swap.AllocationID, "eipAddress": swap.NewIP, "eipManaged": true, "internetMaxBandwidthOut": swap.Bandwidth}})
 }
 
+// confirmInstance asks the cloud, right before any address is touched,
+// whether the key still works and the instance is still there. The swap
+// releases the old IP before it allocates the new one, so starting it with a
+// dead key or on a machine the panel has lost track of could leave the
+// instance with no public IP at all. Automatic swaps also need the instance
+// to be running: a stopped or crashed machine is offline, not blocked.
+func confirmInstance(client cloud.Client, a *app.Account, requireRunning bool) *requestError {
+	instance, err := client.DescribeInstance(rctx(), a.RegionID, a.InstanceID)
+	switch {
+	case cloud.IsCredentialError(err):
+		return &requestError{status: 400, message: fmt.Sprintf("%s AccessKey 无效或权限不足，未更换公网 IP: %v", providerLabel(*a), err)}
+	case cloud.IsNotFound(err):
+		return &requestError{status: 409, message: "云端找不到这台实例，未更换公网 IP"}
+	case err != nil:
+		return &requestError{status: 400, message: "无法从云端确认实例状态，未更换公网 IP: " + err.Error()}
+	case requireRunning && instance.Status != "Running":
+		return &requestError{status: 409, message: fmt.Sprintf("实例当前状态为 %s，不在运行中，未自动更换公网 IP", instance.Status)}
+	}
+	return nil
+}
+
 // swapIP replaces the instance's public IP once. With announce it sends the
 // usual notifications; the retry loop passes false and reports the final
-// outcome itself.
-func (s *Server) swapIP(client cloud.Client, a *app.Account, announce bool) (ipSwap, *requestError) {
+// outcome itself. requireRunning refuses to swap an instance the cloud does
+// not report as running.
+func (s *Server) swapIP(client cloud.Client, a *app.Account, announce, requireRunning bool) (ipSwap, *requestError) {
 	id := a.ID
 	fail := func(status int, message string) (ipSwap, *requestError) {
 		return ipSwap{}, &requestError{status: status, message: message}
+	}
+	if failure := confirmInstance(client, a, requireRunning); failure != nil {
+		return ipSwap{}, failure
 	}
 	var err error
 	// Trust the cloud over the local row for what is bound right now: a
@@ -256,8 +288,10 @@ func (s *Server) syncDNSAfterSwap(accountID int64) {
 // replaceUntilReachable swaps the public IP, checks the new one from mainland
 // China, and swaps again while it is blocked, up to cfg.MaxSwaps times. It
 // stops as soon as an IP is reachable or the result cannot be determined, so
-// an unreachable port or a broken probe never burns through IPs.
-func (s *Server) replaceUntilReachable(id int64, cfg ipCheckSettings) {
+// an unreachable port or a broken probe never burns through IPs. Every swap
+// first confirms the key and the instance with the cloud; auto (the
+// scheduled check) and every retry also require the instance to be running.
+func (s *Server) replaceUntilReachable(id int64, cfg ipCheckSettings, auto bool) {
 	var (
 		name, region, instanceID, firstIP, currentIP string
 		blocked                                      []string
@@ -283,7 +317,7 @@ func (s *Server) replaceUntilReachable(id int64, cfg ipCheckSettings) {
 			finish("error", "公网 IP 更换失败", "云客户端未配置，无法更换公网 IP")
 			return
 		}
-		swap, failure := s.swapIP(client, a, false)
+		swap, failure := s.swapIP(client, a, false, auto || attempt > 1)
 		if failure != nil {
 			finish("error", "公网 IP 更换失败", fmt.Sprintf("第 %d 次更换失败: %s", attempt, failure.message))
 			return

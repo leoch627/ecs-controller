@@ -26,6 +26,16 @@ type fakeEIPClient struct {
 	associate   map[string]error
 	release     map[string]error
 	calls       []string
+	describeErr error // fails the instance lookup that precedes every swap
+}
+
+// DescribeInstance reports the instance as running; it is not recorded in
+// calls because every swap starts with it.
+func (f *fakeEIPClient) DescribeInstance(_ context.Context, _, id string) (*cloud.Instance, error) {
+	if f.describeErr != nil {
+		return nil, f.describeErr
+	}
+	return &cloud.Instance{ID: id, Status: "Running"}, nil
 }
 
 // GetInstanceMonthlyTraffic reports 300 GiB on the old IP and nothing else.
@@ -286,5 +296,63 @@ func TestReplaceIPRejectsInstanceWithoutEIP(t *testing.T) {
 	srv, _ := newReplaceIPServer(t, account, fake)
 	if recorder := replaceIPFor(t, srv); recorder.Code != http.StatusBadRequest || len(fake.calls) != 0 {
 		t.Fatalf("status=%d calls=%v body=%s", recorder.Code, fake.calls, recorder.Body.String())
+	}
+}
+
+func TestReplaceIPChecksTheKeyBeforeReleasingAnything(t *testing.T) {
+	fake := &fakeEIPClient{current: boundEIP(), describeErr: &cloud.APIError{Code: "InvalidAccessKeyId.NotFound", HTTPStatus: 404}}
+	srv, st := newReplaceIPServer(t, selfBoundEIPAccount(), fake)
+
+	recorder := replaceIPFor(t, srv)
+	if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "AccessKey 无效") {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	assertCalls(t, fake, "")
+	assertAccountNetwork(t, st, "eip-old", "203.0.113.10")
+	if _, busy := srv.ipReplacing.Load(int64(1)); busy {
+		t.Fatal("swap lock left behind")
+	}
+}
+
+func TestReplaceIPWithProbeRefusesDeadKeyUpFront(t *testing.T) {
+	fake := &sequenceEIPClient{addresses: []string{"198.51.100.1"}, describeErr: &cloud.APIError{Provider: "aws", Code: "UnrecognizedClientException", HTTPStatus: 400}}
+	srv, st := newReplaceIPServer(t, lightsailAccount(), fake)
+	ipCheckFixture(t, st, 5, []string{"198.51.100.1"}, nil)
+
+	recorder := replaceIPFor(t, srv)
+	if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), "AccessKey 无效") {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	if got := fake.joined(); got != "" {
+		t.Fatalf("calls=%s", got)
+	}
+	if _, busy := srv.ipReplacing.Load(int64(1)); busy {
+		t.Fatal("swap lock left behind")
+	}
+}
+
+func TestReplaceIPRetriesOnlyWhileTheInstanceRuns(t *testing.T) {
+	// A manual swap may still run on a stopped machine, but the retry loop
+	// must not keep swapping one the cloud no longer reports as running.
+	fake := &sequenceEIPClient{addresses: []string{"198.51.100.1", "198.51.100.2"}, status: "Stopped"}
+	srv, st := newReplaceIPServer(t, lightsailAccount(), fake)
+	ipCheckFixture(t, st, 5, []string{"198.51.100.1"}, nil)
+
+	if recorder := replaceIPFor(t, srv); recorder.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	waitForSwap(t, srv)
+
+	if got := fake.joined(); got != "allocate 198.51.100.1,associate ip-1" {
+		t.Fatalf("calls=%s", got)
+	}
+	assertAccountNetwork(t, st, "ip-1", "198.51.100.1")
+	found := false
+	for _, entry := range st.Logs("", 20) {
+		message, _ := entry["message"].(string)
+		found = found || strings.Contains(message, "不在运行中")
+	}
+	if !found {
+		t.Fatal("no log explaining why the retry stopped")
 	}
 }
