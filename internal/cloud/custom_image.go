@@ -40,17 +40,28 @@ type CustomImageClient interface {
 }
 
 // The default custom image: Debian 13 trixie minimal (btrfs, ~264 MB qcow2)
-// that boots from a 1 GB system disk with BIOS/GRUB.
+// that boots from a 1 GB system disk with BIOS/GRUB. It is ninjayo's
+// debian13-minimal-for1gdisk v1.0 with the network pinned to eth0 + DHCP
+// (the original only configures ens3, so most instance types got no IP) and
+// with per-instance SSH host keys and DHCP identity generated on first boot.
 const (
-	DefaultImageURL      = "https://github.com/ninjayo/debian13-minimal-for1gdisk/releases/download/v1.0/debian-final.qcow2"
-	DefaultImageName     = "debian13-1g"
+	DefaultImageURL      = "https://github.com/leoch627/ecs-controller/releases/download/image-debian13-1g-eth0-v1/debian13-1g-eth0.qcow2"
+	DefaultImageName     = "debian13-1g-eth0"
 	DefaultImagePassword = "nodeseekdebian13js"
+
+	// The unpatched original. Instances built from it share the default
+	// password, so they are still logged in to and repaired after boot.
+	legacyDefaultImageURL  = "https://github.com/ninjayo/debian13-minimal-for1gdisk/releases/download/v1.0/debian-final.qcow2"
+	legacyDefaultImageName = "debian13-1g"
 )
 
-// IsDefaultImage reports whether a create request uses the default image,
-// which the controller knows how to log in to and repair after boot.
+// IsDefaultImage reports whether a create request uses the default image (or
+// its unpatched original), which the controller knows how to log in to and
+// repair after boot.
 func IsDefaultImage(name, sourceURL string) bool {
-	return strings.TrimSpace(sourceURL) == DefaultImageURL || strings.TrimSpace(name) == DefaultImageName
+	sourceURL, name = strings.TrimSpace(sourceURL), strings.TrimSpace(name)
+	return sourceURL == DefaultImageURL || name == DefaultImageName ||
+		sourceURL == legacyDefaultImageURL || name == legacyDefaultImageName
 }
 
 const (
@@ -297,6 +308,19 @@ func isImportRoleError(err error) bool {
 	}
 	code := strings.ToLower(apiErr.Code)
 	return strings.Contains(code, "nosetroletoecsservice") || strings.Contains(code, "importrole")
+}
+
+// CheckImageOSS fails when the account cannot use OSS in the region, so a
+// custom-image launch stops before downloading the image file.
+func (s *Service) CheckImageOSS(ctx context.Context, region string) error {
+	client := s.imageOSS(region)
+	if client.HTTPClient == nil || client.HTTPClient.Timeout == 0 {
+		// The upload client has no overall timeout; a check must not hang.
+		copied := *client
+		copied.HTTPClient = &http.Client{Timeout: 20 * time.Second}
+		client = &copied
+	}
+	return client.CheckService(ctx)
 }
 
 func (s *Service) imageOSS(region string) *OSSClient {

@@ -877,18 +877,22 @@ func (s *Server) saveConfig(data map[string]any) error {
 		}
 	}
 	if raw, ok := data["Accounts"].([]any); ok {
+		previous, err := s.Store.LoadGroups()
+		if err != nil {
+			return err
+		}
+		before := make(map[string]app.AccountGroup, len(previous))
+		for _, group := range previous {
+			before[group.GroupKey] = group
+		}
 		groups := make([]app.AccountGroup, 0, len(raw))
 		for _, v := range raw {
 			b, _ := json.Marshal(v)
 			var g app.AccountGroup
 			if json.Unmarshal(b, &g) == nil {
 				if g.AccessKeySecret == "********" {
-					if old, _ := s.Store.LoadGroups(); old != nil {
-						for _, o := range old {
-							if o.GroupKey == g.GroupKey {
-								g.AccessKeySecret = o.AccessKeySecret
-							}
-						}
+					if old, ok := before[g.GroupKey]; ok {
+						g.AccessKeySecret = old.AccessKeySecret
 					}
 				}
 				if g.AccessKeyID != "" && g.RegionID != "" {
@@ -904,7 +908,7 @@ func (s *Server) saveConfig(data map[string]any) error {
 		}
 		// SaveGroups fills in derived keys and persists encrypted secrets on a
 		// copy, so reload the canonical groups before applying or syncing them.
-		groups, err := s.Store.LoadGroups()
+		groups, err = s.Store.LoadGroups()
 		if err != nil {
 			return err
 		}
@@ -915,14 +919,64 @@ func (s *Server) saveConfig(data map[string]any) error {
 			if err := s.Store.ApplyGroupSettings(group); err != nil {
 				return err
 			}
-			if s.Cloud != nil || s.CloudFactory != nil {
-				if _, syncErr := s.syncGroup(group.GroupKey); syncErr != nil {
-					s.Store.AddLog("warning", "账号组同步失败: "+syncErr.Error())
+		}
+		if s.Cloud != nil || s.CloudFactory != nil {
+			accounts, err := s.Store.LoadAccounts(false)
+			if err != nil {
+				return err
+			}
+			var stale []app.AccountGroup
+			for _, group := range groups {
+				if groupNeedsSync(group, before, accounts) {
+					stale = append(stale, group)
 				}
 			}
+			s.syncGroupsConcurrently(stale)
 		}
 	}
 	return nil
+}
+
+// saveSyncConcurrency bounds how many account groups a save syncs with the
+// cloud at once.
+const saveSyncConcurrency = 4
+
+// groupNeedsSync reports whether saving the configuration has to fetch the
+// group's instances right away: it is new, its credentials, region or site
+// changed, or no instance of it is known yet. Every other group keeps its
+// instances, gets its settings applied locally, and is refreshed by the
+// periodic inventory reconciliation, so an unrelated save never waits on the
+// cloud for every account.
+func groupNeedsSync(group app.AccountGroup, before map[string]app.AccountGroup, accounts []app.Account) bool {
+	old, existed := before[group.GroupKey]
+	if !existed || old.AccessKeyID != group.AccessKeyID || old.AccessKeySecret != group.AccessKeySecret || old.RegionID != group.RegionID || old.SiteType != group.SiteType {
+		return true
+	}
+	for _, account := range accounts {
+		if account.InstanceID != "" && (account.GroupKey == group.GroupKey || (account.AccessKeyID == group.AccessKeyID && account.RegionID == group.RegionID)) {
+			return false
+		}
+	}
+	return true
+}
+
+// syncGroupsConcurrently syncs the groups in parallel, so one slow provider
+// endpoint holds up a save by its own latency instead of everyone's sum.
+func (s *Server) syncGroupsConcurrently(groups []app.AccountGroup) {
+	slots := make(chan struct{}, saveSyncConcurrency)
+	var wg sync.WaitGroup
+	for _, group := range groups {
+		wg.Add(1)
+		slots <- struct{}{}
+		go func(group app.AccountGroup) {
+			defer wg.Done()
+			defer func() { <-slots }()
+			if _, err := s.syncAccountGroup(group); err != nil {
+				s.Store.AddLog("warning", fmt.Sprintf("账号组同步失败 [%s/%s]: %v", group.Remark, group.RegionID, err))
+			}
+		}(group)
+	}
+	wg.Wait()
 }
 
 func validateAccountRegionUniqueness(raw []any) error {
@@ -991,7 +1045,9 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, data map[string
 	}
 	publicMode := stringValue(data["publicIpMode"])
 	if publicMode == "" {
-		publicMode = "ecs_public_ip"
+		// Like a console launch without a public IP followed by binding an
+		// EIP: the address can be replaced later and outlives a stop.
+		publicMode = "eip"
 	}
 	if publicMode != "ecs_public_ip" && publicMode != "eip" {
 		s.error(w, 400, "公网 IP 类型无效")
@@ -1007,12 +1063,15 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, data map[string
 		diskCategory = "cloud_essd_entry"
 	}
 	diskSize := number(data["systemDiskSize"], 20)
-	bandwidth := number(data["internetMaxBandwidthOut"], 10)
+	bandwidth := number(data["internetMaxBandwidthOut"], maxCreateBandwidth)
 	if diskSize <= 0 {
 		diskSize = 20
 	}
 	if bandwidth < 1 {
 		bandwidth = 1
+	}
+	if bandwidth > maxCreateBandwidth {
+		bandwidth = maxCreateBandwidth
 	}
 	data["accountGroupKey"], data["regionId"], data["instanceType"], data["osKey"] = groupKey, regionID, instanceType, osKey
 	data["instanceName"], data["publicIpMode"], data["systemDiskCategory"], data["systemDiskSize"], data["internetMaxBandwidthOut"] = name, publicMode, diskCategory, diskSize, bandwidth
@@ -1038,6 +1097,11 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, data map[string
 	}
 	osLabel, imageID := osInfo(osKey)
 	warnings := []any{"Go 版本已改为异步创建；请确认安全组来源和按量费用后继续"}
+	if publicMode == "ecs_public_ip" && bandwidth > maxECSPublicIPBandwidth {
+		warnings = append(warnings, fmt.Sprintf("ECS 普通公网 IP 按流量计费最高 %d Mbps，已从 %d Mbps 调整为 %d Mbps；需要更高带宽请选 EIP", maxECSPublicIPBandwidth, bandwidth, maxECSPublicIPBandwidth))
+		bandwidth = maxECSPublicIPBandwidth
+		data["internetMaxBandwidthOut"] = bandwidth
+	}
 	customImage := osKey == customImageOSKey
 	customURL := strings.TrimSpace(stringValue(data["customImageUrl"]))
 	customName := ""
@@ -1196,6 +1260,16 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, data map[string
 			s.error(w, 400, "当前规格没有可用系统盘类型")
 			return
 		}
+		if readiness, ok := previewClient.(cloud.ReadinessClient); ok {
+			blocker, notes := accountReadiness(r.Context(), readiness, regionID, customImage && imageID == "")
+			if blocker != "" {
+				s.error(w, 400, blocker)
+				return
+			}
+			for _, note := range notes {
+				warnings = append(warnings, note)
+			}
+		}
 	} else if stringValue(data["imageId"]) != "" && !customImage {
 		imageID = stringValue(data["imageId"])
 	}
@@ -1205,7 +1279,7 @@ func (s *Server) preview(w http.ResponseWriter, r *http.Request, data map[string
 	s.previews[id] = data
 	s.mu.Unlock()
 	minDisk, maxDisk := number(data["systemDiskMin"], 20), number(data["systemDiskMax"], 32768)
-	summary := map[string]any{"account": map[string]any{"label": group.Remark, "groupKey": group.GroupKey, "accessKeyId": maskAccessKey(group.AccessKeyID)}, "regionId": data["regionId"], "zoneId": data["zoneId"], "instanceType": instanceType, "instanceName": name, "osKey": osKey, "osLabel": osLabel, "imageId": imageID, "customImage": customImage, "loginUser": loginUser(osKey), "loginPort": loginPort, "clientCidrIp": data["clientCidrIp"], "systemDisk": map[string]any{"category": diskCategory, "size": diskSize, "min": minDisk, "max": maxDisk, "unit": "GB"}, "network": map[string]any{"vpc": map[string]any{"name": "ecs-controller", "cidr": "192.168.0.0/16"}, "vswitch": map[string]any{"name": "ecs-controller", "cidr": "192.168.0.0/24"}, "securityGroup": map[string]any{"name": "ecs-controller", "cidr": "0.0.0.0/0", "rules": []string{"全部协议 全部端口 / 0.0.0.0/0"}}}, "internetMaxBandwidthOut": bandwidth, "publicIpMode": publicMode, "publicIpModeLabel": map[string]string{"eip": "EIP 弹性公网 IP", "ecs_public_ip": "ECS 普通公网 IP"}[publicMode], "accountGroupKey": groupKey}
+	summary := map[string]any{"account": map[string]any{"label": group.Remark, "groupKey": group.GroupKey, "accessKeyId": maskAccessKey(group.AccessKeyID)}, "regionId": data["regionId"], "zoneId": data["zoneId"], "instanceType": instanceType, "instanceName": name, "osKey": osKey, "osLabel": osLabel, "imageId": imageID, "customImage": customImage, "loginUser": loginUser(osKey), "loginPort": loginPort, "clientCidrIp": data["clientCidrIp"], "systemDisk": map[string]any{"category": diskCategory, "size": diskSize, "min": minDisk, "max": maxDisk, "unit": "GB"}, "network": map[string]any{"vpc": map[string]any{"name": "地域默认 VPC（没有则自动创建）"}, "vswitch": map[string]any{"name": "可用区默认交换机（没有则自动创建）"}, "securityGroup": map[string]any{"name": "ecs-controller", "cidr": "0.0.0.0/0", "rules": []string{"全部协议 全部端口 / 0.0.0.0/0"}}}, "internetMaxBandwidthOut": bandwidth, "publicIpMode": publicMode, "publicIpModeLabel": map[string]string{"eip": "EIP 弹性公网 IP", "ecs_public_ip": "ECS 普通公网 IP"}[publicMode], "accountGroupKey": groupKey}
 	if summary["publicIpModeLabel"] == "" {
 		summary["publicIpModeLabel"] = publicMode
 	}
@@ -1686,6 +1760,12 @@ func (s *Server) syncGroup(groupKey string) (int, error) {
 	if group == nil {
 		return 0, fmt.Errorf("账号组不存在")
 	}
+	return s.syncAccountGroup(*group)
+}
+
+// syncAccountGroup fetches the group's instances from the cloud and reconciles
+// the local records with them.
+func (s *Server) syncAccountGroup(group app.AccountGroup) (int, error) {
 	client := s.Cloud
 	if s.CloudFactory != nil {
 		client = s.CloudFactory(app.Account{AccessKeyID: group.AccessKeyID, AccessKeySecret: group.AccessKeySecret, RegionID: group.RegionID, SiteType: group.SiteType})
@@ -1693,7 +1773,7 @@ func (s *Server) syncGroup(groupKey string) (int, error) {
 	if client == nil {
 		return 0, fmt.Errorf("云客户端未配置")
 	}
-	result, err := inventory.SyncGroup(rctx(), s.Store, *group, client, time.Now(), s.Log.Printf)
+	result, err := inventory.SyncGroup(rctx(), s.Store, group, client, time.Now(), s.Log.Printf)
 	return result.RemoteCount, err
 }
 
@@ -1998,6 +2078,42 @@ func randomToken(n int) string {
 func generatePassword() string { return randomToken(12) + "Aa1!" }
 
 const customImageOSKey = "custom"
+
+// maxCreateBandwidth is the peak bandwidth of a new instance when the form
+// leaves it empty, and the ceiling Alibaba Cloud allows for pay-by-traffic EIPs.
+const maxCreateBandwidth = 200
+
+// maxECSPublicIPBandwidth is the pay-by-traffic ceiling for a public IP that
+// RunInstances assigns, lower than the EIP one.
+const maxECSPublicIPBandwidth = 100
+
+// accountReadiness checks what the console otherwise makes you set up by hand
+// before a launch: internet traffic upgraded to CDT billing and, when an image
+// file has to be imported, OSS. A definite "no" from the cloud blocks the
+// preview; a check that could not run only warns, since it may be a passing
+// network problem.
+func accountReadiness(ctx context.Context, client cloud.ReadinessClient, region string, needsOSS bool) (string, []string) {
+	var notes []string
+	enabled, known, err := client.CDTInternetStatus(ctx)
+	switch {
+	case err == nil && known && !enabled:
+		return "该账号的公网流量还没有升级为 CDT 计费：新实例的流量会按普通价格收费，也用不上 CDT 每月免费额度，面板也读不到账号流量。请先在阿里云「云数据传输 CDT」控制台升级后再创建。", nil
+	case err != nil:
+		notes = append(notes, "无法确认账号是否已升级 CDT（"+err.Error()+"）；未升级时流量按普通价格计费，请到「云数据传输 CDT」控制台确认")
+	case !known:
+		notes = append(notes, "CDT 接口未返回开通状态，请到「云数据传输 CDT」控制台确认公网流量已升级为 CDT 计费")
+	}
+	if needsOSS {
+		if err := client.CheckImageOSS(ctx, region); err != nil {
+			var ossErr *cloud.OSSError
+			if errors.As(err, &ossErr) {
+				return "导入镜像需要先把文件上传到 OSS，但该账号现在用不了 OSS（" + ossErr.Error() + "）。请先在阿里云开通对象存储 OSS；已经开通的话，给这个 AccessKey 加上 AliyunOSSFullAccess 权限。", nil
+			}
+			notes = append(notes, "无法确认 OSS 是否可用（"+err.Error()+"）；导入镜像需要先开通对象存储 OSS")
+		}
+	}
+	return "", notes
+}
 
 func loginUser(osKey string) string {
 	if strings.HasPrefix(strings.ToLower(osKey), "windows") {

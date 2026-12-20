@@ -1243,3 +1243,53 @@ func postJSON(t *testing.T, client *http.Client, endpoint string, value map[stri
 	}
 	return resp
 }
+
+type fakeReadiness struct {
+	cdtEnabled, cdtKnown bool
+	cdtErr, ossErr       error
+	ossChecked           bool
+}
+
+func (f *fakeReadiness) CDTInternetStatus(context.Context) (bool, bool, error) {
+	return f.cdtEnabled, f.cdtKnown, f.cdtErr
+}
+
+func (f *fakeReadiness) CheckImageOSS(context.Context, string) error {
+	f.ossChecked = true
+	return f.ossErr
+}
+
+func TestAccountReadinessBlocksOnlyDefiniteAnswers(t *testing.T) {
+	ctx := context.Background()
+	ready := func() *fakeReadiness { return &fakeReadiness{cdtEnabled: true, cdtKnown: true} }
+
+	if blocker, notes := accountReadiness(ctx, ready(), "cn-hongkong", true); blocker != "" || len(notes) != 0 {
+		t.Fatalf("ready account: blocker=%q notes=%v", blocker, notes)
+	}
+	noCDT := ready()
+	noCDT.cdtEnabled = false
+	if blocker, _ := accountReadiness(ctx, noCDT, "cn-hongkong", false); !strings.Contains(blocker, "CDT") {
+		t.Fatalf("CDT not upgraded must block, got %q", blocker)
+	}
+	cdtDown := ready()
+	cdtDown.cdtErr = fmt.Errorf("timeout")
+	if blocker, notes := accountReadiness(ctx, cdtDown, "cn-hongkong", false); blocker != "" || len(notes) != 1 {
+		t.Fatalf("failed CDT check must only warn: blocker=%q notes=%v", blocker, notes)
+	}
+	noOSS := ready()
+	noOSS.ossErr = &cloud.OSSError{Code: "UserDisable", Message: "UserDisable", HTTPStatus: 403}
+	if blocker, _ := accountReadiness(ctx, noOSS, "cn-hongkong", true); !strings.Contains(blocker, "OSS") {
+		t.Fatalf("OSS refusal must block an image import, got %q", blocker)
+	}
+	ossDown := ready()
+	ossDown.ossErr = fmt.Errorf("dial tcp: i/o timeout")
+	if blocker, notes := accountReadiness(ctx, ossDown, "cn-hongkong", true); blocker != "" || len(notes) != 1 {
+		t.Fatalf("failed OSS check must only warn: blocker=%q notes=%v", blocker, notes)
+	}
+	// Without an image file to import, OSS is not needed at all.
+	skipped := ready()
+	skipped.ossErr = &cloud.OSSError{Code: "UserDisable"}
+	if blocker, _ := accountReadiness(ctx, skipped, "cn-hongkong", false); blocker != "" || skipped.ossChecked {
+		t.Fatalf("OSS must not be checked without an import: blocker=%q checked=%v", blocker, skipped.ossChecked)
+	}
+}

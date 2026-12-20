@@ -108,13 +108,17 @@ token 只用于首次初始化，不是管理员登录密码，也不能用于�
 
 | 想使用的功能 | 额外添加的权限 |
 | --- | --- |
-| 在面板中创建实例，并自动创建网络 | [AliyunVPCFullAccess](https://help.aliyun.com/zh/ram/developer-reference/aliyunvpcfullaccess) |
+| 在面板中创建实例（使用地域的默认 VPC 和交换机，没有时自动创建） | [AliyunVPCFullAccess](https://help.aliyun.com/zh/ram/developer-reference/aliyunvpcfullaccess) |
 | 创建实例时使用 EIP、更换 EIP，或释放实例时清理 EIP | [AliyunEIPFullAccess](https://help.aliyun.com/zh/ram/developer-reference/aliyuneipfullaccess) |
 | 查看余额和消费账单 | [AliyunBSSReadOnlyAccess](https://help.aliyun.com/zh/ram/developer-reference/aliyunbssreadonlyaccess) |
 
 | 创建实例时选择“自定义镜像（OSS 上传导入）” | [AliyunOSSFullAccess](https://help.aliyun.com/zh/ram/developer-reference/aliyunossfullaccess)；首次导入还需要账号下存在 `AliyunECSImageImportDefaultRole` 角色（给子账号加 `AliyunRAMFullAccess` 可自动创建，或在 ECS 控制台“导入镜像”页点一次授权） |
 
 不用对应功能时，可以不添加额外权限。**VPC 权限不包含 EIP 管理权限**，需要单独添加 EIP 权限。创建实例和 EIP 可能产生费用，请按需授权。
+
+在面板中创建实例默认不分配公网 IP，开机后再申请一个 200 Mbps、按流量计费的 EIP 并绑定（可在创建表单里改带宽或改用普通公网 IP）。创建前的预检会确认账号的公网流量已升级为 CDT 计费；导入自定义镜像时还会确认已开通 OSS。没有满足的话，预检会提示先去阿里云控制台处理。
+
+自定义镜像默认是能装进 1 GB 系统盘的 Debian 13 极简版（[发布页](https://github.com/leoch627/ecs-controller/releases/tag/image-debian13-1g-eth0-v1)）。它基于 ninjayo/debian13-minimal-for1gdisk，修正了网卡名写死为 `ens3` 导致多数实例开机拿不到 IP 的问题。创建后面板会自动登录、修复极简环境，并把 root 密码换成随机密码。
 
 ### 怎么看账号测试结果
 
@@ -177,6 +181,8 @@ token 只用于首次初始化，不是管理员登录密码，也不能用于�
 
 国内连不上时会隔几秒复测一次，两次都失败才算被墙。探测机不可用时同样按“无法判断”处理，不会白白消耗 IP。阿里云和 AWS 的实例都适用；实例卡片上的“检测”按钮可以随时检测当前 IP。
 
+每次更换（包括手动更换和被墙后的自动再换）动旧 IP 之前，都会先向云端查询一次实例：AccessKey 失效、权限不足、查不到实例或查询出错时直接停止，旧 IP 保持不动。自动更换和被墙后的再换还要求云端报告实例正在运行，掉线、停机的机器不会被换 IP。
+
 ### 部署探测程序
 
 探测程序 `gfw-probe` 是一个没有依赖的单文件程序，放在任意一台国内的 Linux 机器上运行。在能访问 GitHub 的电脑上编译后传过去：
@@ -219,7 +225,7 @@ WantedBy=multi-user.target
 - **探测密钥**：和 `PROBE_TOKEN` 一致。
 - **检测端口**：实例上实际对外提供服务的 TCP 端口，并确认实例防火墙已放行。只被封了某个端口时，要检测那个端口才看得出来。
 - **被墙时最多更换次数**：默认 5，包含第一次更换。
-- **定时检测间隔**：默认 20 分钟，填 0 关闭。每隔这么久检测一次所有运行中、可以更换 IP 的实例（绑定了 EIP 的阿里云实例和 AWS 实例），被墙就按上面的规则自动更换并发通知。面板和探测机都连不上时不换；一轮里超过一半的实例同时不可达时，按探测机自身网络故障处理，只写日志不换。在“不参与定时检测的机器”里勾选的实例既不检测也不自动换 IP，手动“更换 IP”不受影响。
+- **定时检测间隔**：默认 20 分钟，填 0 关闭。每隔这么久检测一次所有运行中、可以更换 IP 的实例（绑定了 EIP 的阿里云实例和 AWS 实例），被墙就按上面的规则自动更换并发通知。面板和探测机都连不上时不换；一轮里超过一半的实例同时不可达时，按探测机自身网络故障处理，只写日志不换。只有一台被判被墙、本轮又没有别的机器国内可达时，会让探测机再连几台其他运行中的机器，确认探测机自身网络正常才换，确认不了只写日志、发一次通知，不换。AccessKey 失效、最近一次读取实例状态失败、超过 90 分钟没有从云端确认过状态的实例，定时检测会跳过，既不检测也不换，恢复后自动继续；这类跳过每台只记一次日志。在“不参与定时检测的机器”里勾选的实例既不检测也不自动换 IP，手动“更换 IP”不受影响。
 
 点“测试连接”确认后保存。之后点“更换 IP”会在后台执行，实例卡片显示“更换 IP 中”，结束后显示“国内可达”“疑似被墙”或“无法判断”，结果同时写入系统日志并发送通知。
 

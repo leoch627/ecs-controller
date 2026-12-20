@@ -67,6 +67,14 @@ type PreflightClient interface {
 	GetSystemDiskOptions(context.Context, string, string, string) ([]map[string]any, error)
 }
 
+// ReadinessClient checks the account prerequisites that the ECS console asks
+// for by hand before a custom-image launch: internet traffic upgraded to CDT
+// billing, and OSS activated to stage the image file.
+type ReadinessClient interface {
+	CDTInternetStatus(ctx context.Context) (enabled, known bool, err error)
+	CheckImageOSS(ctx context.Context, region string) error
+}
+
 type BillingClient interface {
 	GetAccountBalance(context.Context, string) (float64, string, error)
 	GetBillOverview(context.Context, string, string) (float64, string, error)
@@ -188,6 +196,9 @@ type Service struct {
 	ImageOSS          *OSSClient
 	ImageHTTP         *http.Client
 	ImagePollInterval time.Duration
+	// NetworkPollInterval is how often a new VPC or vSwitch is checked while
+	// it becomes Available; zero uses the default.
+	NetworkPollInterval time.Duration
 }
 
 func NewRPCService(accessKey, secret, region string) *Service {
@@ -596,6 +607,21 @@ func (s *Service) AllocateEIPLike(ctx context.Context, region string, template E
 	}
 	result, err := s.EIP.Call(ctx, "AllocateEipAddress", params)
 	return stringValue(result["AllocationId"]), stringValue(result["EipAddress"]), err
+}
+
+// CDTInternetStatus asks whether the account's internet traffic is billed
+// through CDT ("升级 CDT" in the console), which is what makes the monthly
+// free CDT quota apply. known is false when the response does not say.
+func (s *Service) CDTInternetStatus(ctx context.Context) (enabled, known bool, err error) {
+	result, err := s.CDT.Call(ctx, "GetCdtInternetServiceStatus", nil)
+	if err != nil {
+		return false, false, err
+	}
+	value, present := result["Enabled"]
+	if !present {
+		return false, false, nil
+	}
+	return stringValue(value) == "true", true, nil
 }
 
 func (s *Service) GetTraffic(ctx context.Context, targetRegion string) (float64, error) {
@@ -1066,31 +1092,138 @@ func (s *Service) PrepareNetwork(ctx context.Context, region, cidr, zone, client
 	return s.PrepareNetworkForPort(ctx, region, cidr, zone, clientCIDR, 22)
 }
 
+const (
+	controllerSecurityGroupName = "ecs-controller"
+	networkReadyTimeout         = 3 * time.Minute
+)
+
+// PrepareNetworkForPort picks the network for a new instance the way the ECS
+// console does: the region's default VPC and a vSwitch of it in the zone,
+// created with CreateDefaultVpc / CreateDefaultVSwitch only when missing. A
+// new VPC stays Pending for a while and rejects CreateVSwitch with
+// IncorrectVpcStatus, so each new resource is waited on until Available. The
+// network and the "ecs-controller" security group are shared by every later
+// creation, so a failed task leaves nothing that needs rolling back and
+// retries no longer pile up VPCs until the quota runs out.
+//
+// cidr, clientCIDR and port are kept in the signature for older callers: the
+// default VPC has its own CIDR, and the security group opens every port.
 func (s *Service) PrepareNetworkForPort(ctx context.Context, region, cidr, zone, clientCIDR string, port int) (string, string, string, error) {
-	// Network provisioning is deliberately explicit. Existing resources can be
-	// selected by the caller; this path creates a minimal isolated network.
-	vpc, err := s.VPC.Call(ctx, "CreateVpc", map[string]string{"RegionId": region, "CidrBlock": cidr, "VpcName": "ecs-controller"})
+	_, _, _ = cidr, clientCIDR, port
+	vpcID, err := s.defaultVPC(ctx, region)
 	if err != nil {
 		return "", "", "", err
 	}
-	vpcID := stringValue(vpc["VpcId"])
-	vs, err := s.VPC.Call(ctx, "CreateVSwitch", map[string]string{"RegionId": region, "VpcId": vpcID, "ZoneId": zone, "CidrBlock": "192.168.0.0/24", "VSwitchName": "ecs-controller"})
+	vswitchID, err := s.zoneVSwitch(ctx, region, vpcID, zone)
 	if err != nil {
 		return vpcID, "", "", err
 	}
-	vsID := stringValue(vs["VSwitchId"])
-	sg, err := s.ECS.Call(ctx, "CreateSecurityGroup", map[string]string{"RegionId": region, "VpcId": vpcID, "SecurityGroupName": "ecs-controller"})
+	securityGroupID, err := s.controllerSecurityGroup(ctx, region, vpcID)
 	if err != nil {
-		return vpcID, vsID, "", err
+		return vpcID, vswitchID, "", err
+	}
+	return vpcID, vswitchID, securityGroupID, nil
+}
+
+func (s *Service) defaultVPC(ctx context.Context, region string) (string, error) {
+	// The docs disagree on whether IsDefault=true filters, so check the field.
+	result, err := s.VPC.Call(ctx, "DescribeVpcs", map[string]string{"RegionId": region, "IsDefault": "true", "PageSize": "50"})
+	if err != nil {
+		return "", fmt.Errorf("查询默认 VPC 失败: %w", err)
+	}
+	for _, vpc := range mapsAt(result, "Vpcs.Vpc") {
+		if stringValue(vpc["IsDefault"]) == "true" {
+			id := stringValue(vpc["VpcId"])
+			return id, s.waitNetworkReady(ctx, "DescribeVpcs", "VpcId", id, "Vpcs.Vpc", "VPC", region)
+		}
+	}
+	created, err := s.VPC.Call(ctx, "CreateDefaultVpc", map[string]string{"RegionId": region})
+	if err != nil {
+		return "", fmt.Errorf("创建默认 VPC 失败: %w", err)
+	}
+	id := stringValue(created["VpcId"])
+	if id == "" {
+		return "", fmt.Errorf("CreateDefaultVpc 未返回 VpcId")
+	}
+	return id, s.waitNetworkReady(ctx, "DescribeVpcs", "VpcId", id, "Vpcs.Vpc", "VPC", region)
+}
+
+func (s *Service) zoneVSwitch(ctx context.Context, region, vpcID, zone string) (string, error) {
+	result, err := s.VPC.Call(ctx, "DescribeVSwitches", map[string]string{"RegionId": region, "VpcId": vpcID, "ZoneId": zone, "PageSize": "50"})
+	if err != nil {
+		return "", fmt.Errorf("查询交换机失败: %w", err)
+	}
+	chosen := ""
+	for _, vswitch := range mapsAt(result, "VSwitches.VSwitch") {
+		if stringValue(vswitch["ZoneId"]) != "" && stringValue(vswitch["ZoneId"]) != zone {
+			continue
+		}
+		if free, ok := vswitch["AvailableIpAddressCount"]; ok && floatValue(free) <= 0 {
+			continue
+		}
+		// Prefer the zone's default vSwitch, as the console does.
+		if chosen == "" || stringValue(vswitch["IsDefault"]) == "true" {
+			chosen = stringValue(vswitch["VSwitchId"])
+		}
+	}
+	if chosen == "" {
+		created, err := s.VPC.Call(ctx, "CreateDefaultVSwitch", map[string]string{"RegionId": region, "ZoneId": zone})
+		if err != nil {
+			return "", fmt.Errorf("在可用区 %s 创建默认交换机失败: %w", zone, err)
+		}
+		if chosen = stringValue(created["VSwitchId"]); chosen == "" {
+			return "", fmt.Errorf("CreateDefaultVSwitch 未返回 VSwitchId")
+		}
+	}
+	return chosen, s.waitNetworkReady(ctx, "DescribeVSwitches", "VSwitchId", chosen, "VSwitches.VSwitch", "交换机", region)
+}
+
+func (s *Service) controllerSecurityGroup(ctx context.Context, region, vpcID string) (string, error) {
+	result, err := s.ECS.Call(ctx, "DescribeSecurityGroups", map[string]string{"RegionId": region, "VpcId": vpcID, "SecurityGroupName": controllerSecurityGroupName, "PageSize": "50"})
+	if err != nil {
+		return "", fmt.Errorf("查询安全组失败: %w", err)
+	}
+	for _, group := range mapsAt(result, "SecurityGroups.SecurityGroup") {
+		if stringValue(group["SecurityGroupName"]) == controllerSecurityGroupName {
+			return stringValue(group["SecurityGroupId"]), nil
+		}
+	}
+	sg, err := s.ECS.Call(ctx, "CreateSecurityGroup", map[string]string{"RegionId": region, "VpcId": vpcID, "SecurityGroupName": controllerSecurityGroupName})
+	if err != nil {
+		return "", fmt.Errorf("创建安全组失败: %w", err)
 	}
 	sgID := stringValue(sg["SecurityGroupId"])
-	// New instances accept every IPv4 address on every port and protocol;
-	// clientCIDR and port are kept in the signature for older callers.
-	_, _ = clientCIDR, port
+	// New instances accept every IPv4 address on every port and protocol.
 	if _, authErr := s.ECS.Call(ctx, "AuthorizeSecurityGroup", map[string]string{"RegionId": region, "SecurityGroupId": sgID, "IpProtocol": "all", "PortRange": "-1/-1", "SourceCidrIp": "0.0.0.0/0", "Policy": "accept", "Priority": "1", "Description": "ecs-controller allow all IPv4"}); authErr != nil {
-		return vpcID, vsID, sgID, authErr
+		return sgID, fmt.Errorf("设置安全组规则失败: %w", authErr)
 	}
-	return vpcID, vsID, sgID, nil
+	return sgID, nil
+}
+
+// waitNetworkReady polls a VPC or vSwitch until it is Available.
+func (s *Service) waitNetworkReady(ctx context.Context, action, idParam, id, path, label, region string) error {
+	interval := s.NetworkPollInterval
+	if interval <= 0 {
+		interval = 3 * time.Second
+	}
+	deadline := time.Now().Add(networkReadyTimeout)
+	for {
+		result, err := s.VPC.Call(ctx, action, map[string]string{"RegionId": region, idParam: id})
+		if err != nil {
+			return fmt.Errorf("查询%s %s 状态失败: %w", label, id, err)
+		}
+		for _, item := range mapsAt(result, path) {
+			if stringValue(item[idParam]) == id && stringValue(item["Status"]) == "Available" {
+				return nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s %s 在 %s 内未就绪", label, id, networkReadyTimeout)
+		}
+		if err := sleepCtx(ctx, interval); err != nil {
+			return err
+		}
+	}
 }
 
 func (s *Service) CleanupNetwork(ctx context.Context, region, vpcID, vswitchID, securityGroupID string) error {

@@ -806,8 +806,6 @@ func (w *Worker) createECS(ctx context.Context, job *store.Job) (err error) {
 	}
 
 	var createdInstance, allocationID string
-	var createdVPC, createdVSwitch, createdSecurityGroup string
-	networkCreated := false
 	defer func() {
 		if err == nil {
 			return
@@ -815,16 +813,15 @@ func (w *Worker) createECS(ctx context.Context, job *store.Job) (err error) {
 		rollbackCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		// Every resource created by this task is tracked locally before moving on
-		// to the next step, so retries can compensate known partial state.
+		// to the next step, so retries can compensate known partial state. The
+		// network is the region's shared default VPC, which later creations
+		// reuse, so it is never rolled back.
 		if allocationID != "" {
 			_ = client.UnassociateEIP(rollbackCtx, task.RegionID, allocationID)
 			_ = client.ReleaseEIP(rollbackCtx, task.RegionID, allocationID)
 		}
 		if createdInstance != "" {
 			_ = client.DeleteInstance(rollbackCtx, task.RegionID, createdInstance)
-		}
-		if networkCreated {
-			_ = client.CleanupNetwork(rollbackCtx, task.RegionID, createdVPC, createdVSwitch, createdSecurityGroup)
 		}
 		_ = w.Store.UpdateTask(task.TaskID, map[string]any{"status": "failed", "step": "已回滚云资源", "error_message": err.Error(), "instance_id": createdInstance, "eip_allocation_id": allocationID})
 	}()
@@ -862,8 +859,6 @@ func (w *Worker) createECS(ctx context.Context, job *store.Job) (err error) {
 		} else {
 			vpcID, vswitchID, securityGroupID, err = client.PrepareNetwork(ctx, task.RegionID, stringOr(payload, "cidr", "192.168.0.0/16"), zoneID, stringOr(payload, "clientCidrIp", "127.0.0.1/32"))
 		}
-		createdVPC, createdVSwitch, createdSecurityGroup = vpcID, vswitchID, securityGroupID
-		networkCreated = true
 		if err != nil {
 			return err
 		}

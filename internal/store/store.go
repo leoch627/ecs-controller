@@ -1074,9 +1074,11 @@ func (s *Store) SetScheduleStopActive(id int64, active bool) error {
 
 // BlockCurrentlyStoppedInstances prevents a new ECS creation from making the
 // keep-alive or monthly-start automation wake up instances that were already
-// intentionally stopped by the operator.
+// intentionally stopped by the operator. Instances stopped by traffic
+// protection are left alone: the operator did not choose that stop, and the
+// monthly auto-start exists to bring them back when the quota resets.
 func (s *Store) BlockCurrentlyStoppedInstances() error {
-	_, err := s.DB.Exec(`UPDATE accounts SET auto_start_blocked=1 WHERE instance_status='Stopped' AND is_deleted=0`)
+	_, err := s.DB.Exec(`UPDATE accounts SET auto_start_blocked=1 WHERE instance_status='Stopped' AND is_deleted=0 AND COALESCE(schedule_blocked_by_traffic,0)=0`)
 	return err
 }
 
