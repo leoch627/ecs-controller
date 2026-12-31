@@ -10,6 +10,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -467,5 +468,93 @@ func TestOIDCConfigFromEnv(t *testing.T) {
 		if cfg, err := load(map[string]string{key: value}); cfg != nil || err == nil || !strings.Contains(err.Error(), key) {
 			t.Fatalf("%s=%q: cfg=%v err=%v", key, value, cfg, err)
 		}
+	}
+}
+
+func TestOIDCStartsWriteNoRows(t *testing.T) {
+	p := newOIDCPanel(t, true)
+	changes := func() (total int) {
+		// Counts every row written on the store's single connection.
+		if err := p.store.DB.QueryRow(`SELECT total_changes()`).Scan(&total); err != nil {
+			t.Fatal(err)
+		}
+		return total
+	}
+	before := changes()
+	for range 500 {
+		p.start()
+	}
+	if after := changes(); after != before {
+		t.Fatalf("anonymous login starts wrote %d rows", after-before)
+	}
+	if len(p.srv.oidc.consumed) != 0 {
+		t.Fatalf("anonymous login starts left %d records in memory", len(p.srv.oidc.consumed))
+	}
+	if _, location := p.finish(p.goodCallback()); location != "/" {
+		t.Fatalf("location=%q log=%q", location, p.logs.String())
+	}
+}
+
+func TestOIDCStateCookieMustBeSealedAndFresh(t *testing.T) {
+	pending := oidcPending{State: "known", Nonce: "known", Verifier: "known", Expires: time.Now().Add(time.Minute).Unix()}
+	plain, _ := json.Marshal(pending)
+	for name, cookie := range map[string]func(*oidcProvider) string{
+		"plain JSON": func(*oidcProvider) string { return base64.RawURLEncoding.EncodeToString(plain) },
+		"not base64": func(*oidcProvider) string { return "ENC1!" },
+		"too short":  func(*oidcProvider) string { return "AAAA" },
+		"another key": func(*oidcProvider) string {
+			v, _ := (&oidcProvider{aead: newOIDCStateAEAD()}).sealPending(pending)
+			return v
+		},
+		"tampered": func(o *oidcProvider) string {
+			v, _ := o.sealPending(pending)
+			raw, _ := base64.RawURLEncoding.DecodeString(v)
+			raw[len(raw)/2] ^= 1
+			return base64.RawURLEncoding.EncodeToString(raw)
+		},
+		"expired": func(o *oidcProvider) string {
+			old := pending
+			old.Expires = time.Now().Add(-time.Second).Unix()
+			v, _ := o.sealPending(old)
+			return v
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newOIDCPanel(t, true)
+			req, _ := http.NewRequest(http.MethodGet, p.url+oidcCallbackPath+"?code="+testOIDCCode+"&state=known", nil)
+			req.AddCookie(&http.Cookie{Name: oidcStateCookie, Value: cookie(p.srv.oidc)})
+			resp, err := p.browser.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			p.expectRefused(resp.Header.Get("Location"), oidcErrState)
+			if p.provider.tokenHits != 0 {
+				t.Fatal("the code was exchanged for a bad cookie")
+			}
+		})
+	}
+}
+
+func TestOIDCConsumedStatesAreBounded(t *testing.T) {
+	p := &oidcProvider{consumed: map[string]time.Time{}}
+	now := time.Now()
+	login := func(i int) oidcPending {
+		return oidcPending{State: strconv.Itoa(i), Expires: now.Add(oidcStateTTL).Unix()}
+	}
+	for i := range oidcMaxConsumed + 50 {
+		if !p.consume(login(i), now) {
+			t.Fatalf("first use of %d refused", i)
+		}
+	}
+	if len(p.consumed) != oidcMaxConsumed || len(p.consumedOrder) != oidcMaxConsumed {
+		t.Fatalf("records=%d order=%d, want %d", len(p.consumed), len(p.consumedOrder), oidcMaxConsumed)
+	}
+	if p.consume(login(oidcMaxConsumed+49), now) {
+		t.Fatal("a used state was accepted again")
+	}
+	later := now.Add(oidcStateTTL + time.Second)
+	if !p.consume(oidcPending{State: "new", Expires: later.Add(oidcStateTTL).Unix()}, later) || len(p.consumed) != 1 {
+		t.Fatalf("expired records were kept: %d", len(p.consumed))
 	}
 }

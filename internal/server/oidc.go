@@ -2,6 +2,9 @@ package server
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -21,11 +24,11 @@ const (
 	oidcLoginPath    = "/oidc/login"
 	oidcCallbackPath = "/oidc/callback"
 	oidcStateCookie  = "ecs_oidc_state"
-	oidcStateKind    = "oidc"
 	oidcStateTTL     = 10 * time.Minute
 	oidcHTTPTimeout  = 8 * time.Second
 	oidcClockSkew    = time.Minute
 	oidcMaxResponse  = 1 << 20
+	oidcMaxConsumed  = 10000
 
 	// Fixed codes for the login page, which maps them to messages. Nothing the
 	// provider or the browser sends ever reaches the redirect.
@@ -94,22 +97,45 @@ type oidcEndpoints struct {
 type oidcProvider struct {
 	OIDCConfig
 	client *http.Client
+	aead   cipher.AEAD // seals the state cookie
 
-	mu        sync.Mutex
-	endpoints *oidcEndpoints
+	mu            sync.Mutex
+	endpoints     *oidcEndpoints
+	consumed      map[string]time.Time // states that already had their callback
+	consumedOrder []string             // the same states, oldest first
 }
 
-// oidcPending is kept server-side, sealed, under the random ID in the cookie.
+// oidcPending is one login in progress. It lives only in the browser's sealed
+// cookie, so starting a login costs the server no storage.
 type oidcPending struct {
 	State    string `json:"state"`
 	Nonce    string `json:"nonce"`
 	Verifier string `json:"verifier"`
+	Expires  int64  `json:"exp"`
 }
 
 // EnableOIDC turns single sign-on on. It does not contact the provider, so an
 // outage there cannot affect startup or the other login methods.
 func (s *Server) EnableOIDC(cfg OIDCConfig) {
-	s.oidc = &oidcProvider{OIDCConfig: cfg, client: newOIDCHTTPClient(http.DefaultTransport)}
+	s.oidc = &oidcProvider{OIDCConfig: cfg, client: newOIDCHTTPClient(http.DefaultTransport), aead: newOIDCStateAEAD(), consumed: map[string]time.Time{}}
+}
+
+// newOIDCStateAEAD uses a fresh key per process. A restart ends the logins in
+// progress, which also means forgetting the consumed states is harmless.
+func newOIDCStateAEAD() cipher.AEAD {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		panic(err)
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		panic(err)
+	}
+	aead, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		panic(err)
+	}
+	return aead
 }
 
 func newOIDCHTTPClient(transport http.RoundTripper) *http.Client {
@@ -141,21 +167,13 @@ func (s *Server) oidcLogin(w http.ResponseWriter, r *http.Request) {
 		oidcFail(w, r, oidcErrUnavailable)
 		return
 	}
-	pending := oidcPending{State: randomToken(32), Nonce: randomToken(32), Verifier: randomToken(32)}
-	data, err := json.Marshal(pending)
+	pending := oidcPending{State: randomToken(32), Nonce: randomToken(32), Verifier: randomToken(32), Expires: time.Now().Add(oidcStateTTL).Unix()}
+	sealed, err := s.oidc.sealPending(pending)
 	if err != nil {
 		oidcFail(w, r, oidcErrInternal)
 		return
 	}
-	// The WebAuthn challenge table already provides sealed, expiring,
-	// single-use login state that is excluded from backups.
-	id := randomToken(32)
-	if err := s.Store.SavePasskeyChallenge(id, oidcStateKind, "", string(data), oidcStateTTL); err != nil {
-		s.Log.Printf("oidc state save failed: %v", err)
-		oidcFail(w, r, oidcErrInternal)
-		return
-	}
-	s.setOIDCStateCookie(w, id, int(oidcStateTTL/time.Second))
+	s.setOIDCStateCookie(w, sealed, int(oidcStateTTL/time.Second))
 
 	challenge := sha256.Sum256([]byte(pending.Verifier))
 	query := target.Query()
@@ -369,24 +387,63 @@ func (p *oidcProvider) fetchJSON(req *http.Request, stage string, target any) er
 	return nil
 }
 
-// consumeOIDCState removes the pending login from the browser and the store, so
-// every attempt gets one callback.
+// consumeOIDCState takes the pending login out of the cookie and marks it used,
+// so every attempt gets one callback, whether it succeeds or not.
 func (s *Server) consumeOIDCState(w http.ResponseWriter, r *http.Request) (oidcPending, bool) {
-	var pending oidcPending
 	cookie, err := r.Cookie(oidcStateCookie)
 	if err != nil || cookie.Value == "" {
-		return pending, false
+		return oidcPending{}, false
 	}
 	s.setOIDCStateCookie(w, "", -1)
-	data, ok, err := s.Store.ConsumePasskeyChallenge(cookie.Value, oidcStateKind, "")
-	if err != nil {
-		s.Log.Printf("oidc state read failed: %v", err)
-		return pending, false
-	}
-	if !ok || json.Unmarshal([]byte(data), &pending) != nil || pending.State == "" {
-		return pending, false
+	now := time.Now()
+	pending, ok := s.oidc.openPending(cookie.Value, now)
+	if !ok || !s.oidc.consume(pending, now) {
+		return oidcPending{}, false
 	}
 	return pending, true
+}
+
+func (p *oidcProvider) sealPending(pending oidcPending) (string, error) {
+	data, err := json.Marshal(pending)
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(p.aead.Seal(nil, nil, data, nil)), nil
+}
+
+func (p *oidcProvider) openPending(value string, now time.Time) (oidcPending, bool) {
+	var pending oidcPending
+	sealed, err := base64.RawURLEncoding.DecodeString(value)
+	if err != nil {
+		return oidcPending{}, false
+	}
+	data, err := p.aead.Open(nil, nil, sealed, nil)
+	if err != nil || json.Unmarshal(data, &pending) != nil || pending.State == "" || now.Unix() >= pending.Expires {
+		return oidcPending{}, false
+	}
+	return pending, true
+}
+
+// consume reports whether this is the first callback for the login. The record
+// is bounded: when full it drops the oldest state, whose authorization code the
+// provider still accepts only once.
+func (p *oidcProvider) consume(pending oidcPending, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, used := p.consumed[pending.State]; used {
+		return false
+	}
+	for len(p.consumedOrder) > 0 {
+		oldest := p.consumedOrder[0]
+		if len(p.consumedOrder) < oidcMaxConsumed && now.Before(p.consumed[oldest]) {
+			break
+		}
+		delete(p.consumed, oldest)
+		p.consumedOrder = p.consumedOrder[1:]
+	}
+	p.consumed[pending.State] = time.Unix(pending.Expires, 0)
+	p.consumedOrder = append(p.consumedOrder, pending.State)
+	return true
 }
 
 func (s *Server) setOIDCStateCookie(w http.ResponseWriter, value string, maxAge int) {
