@@ -37,6 +37,11 @@ func main() {
 	srv := server.New(st, dataDir, filepath.Join(root, "template.html"), os.Getenv("ECS_SETUP_TOKEN"), client)
 	srv.CookieSecure = env("ECS_COOKIE_SECURE", "0") == "1" || strings.EqualFold(env("ECS_COOKIE_SECURE", "0"), "true")
 	srv.UpdateDir = env("ECS_UPDATE_DIR", "")
+	if oidc, err := server.OIDCConfigFromEnv(os.Getenv); err != nil {
+		log.Printf("警告：SSO 登录未启用，%v", err)
+	} else if oidc != nil {
+		srv.EnableOIDC(*oidc)
+	}
 	srv.CloudFactory = func(group app.Account) cloud.Client {
 		return cloud.NewClient(group.AccessKeyID, group.AccessKeySecret, group.RegionID, group.SiteType)
 	}

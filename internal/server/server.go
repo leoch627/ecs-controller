@@ -52,6 +52,7 @@ type Server struct {
 	// SyncDNS points an instance's DNS records at its current public IP; nil
 	// leaves that to the monitor.
 	SyncDNS func(ctx context.Context, accountID int64)
+	oidc    *oidcProvider // nil while single sign-on is off
 }
 
 func New(st *store.Store, dataDir, templatePath, setupToken string, client cloud.Client) *Server {
@@ -127,6 +128,14 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		s.json(w, 200, map[string]any{"ok": true, "initialized": s.Store.IsInitialized()})
 		return
 	}
+	if s.oidc != nil && r.URL.Path == oidcLoginPath {
+		s.oidcLogin(w, r)
+		return
+	}
+	if s.oidc != nil && r.URL.Path == oidcCallbackPath {
+		s.oidcCallback(w, r)
+		return
+	}
 	action := r.URL.Query().Get("action")
 	if action == "" && (r.URL.Path == "/" || r.URL.Path == "/index.html" || r.URL.Path == "/index.php") {
 		s.serveTemplate(w)
@@ -199,7 +208,7 @@ func (s *Server) serveTemplate(w http.ResponseWriter) {
 }
 func (s *Server) checkInit(w http.ResponseWriter) {
 	passkeyCount := s.Store.PasskeyCount()
-	s.json(w, 200, map[string]any{"initialized": s.Store.IsInitialized(), "password_login_enabled": s.passwordLoginEnabled(), "passkey_enabled": passkeyCount > 0, "passkey_count": passkeyCount, "brand": map[string]any{"name": s.Store.GetSetting("app_name", "ECS 控制台"), "logo_url": s.Store.GetSetting("app_logo_url", "")}})
+	s.json(w, 200, map[string]any{"initialized": s.Store.IsInitialized(), "password_login_enabled": s.passwordLoginEnabled(), "passkey_enabled": passkeyCount > 0, "passkey_count": passkeyCount, "oidc": s.oidc != nil, "brand": map[string]any{"name": s.Store.GetSetting("app_name", "ECS 控制台"), "logo_url": s.Store.GetSetting("app_logo_url", "")}})
 }
 
 func (s *Server) setup(w http.ResponseWriter, r *http.Request) {

@@ -2283,6 +2283,11 @@
             margin-top: 18px;
         }
 
+        .passkey-login-option .full-width-button {
+            width: 100%;
+            margin-top: 12px;
+        }
+
         .passkey-login-option__rule {
             display: flex;
             align-items: center;
@@ -5561,7 +5566,7 @@
                             <h2 class="auth-brand__title">管理员登录</h2>
                         </div>
                     </div>
-                    <p class="auth-brand__lead">{{ passwordLoginEnabled ? '登录后查看实例状态、流量用量、定时策略和系统日志。' : '密码登录已关闭，请使用 Passkey 验证后进入控制台。' }}</p>
+                    <p class="auth-brand__lead">{{ passwordLoginEnabled ? '登录后查看实例状态、流量用量、定时策略和系统日志。' : `密码登录已关闭，请使用 Passkey${oidcEnabled ? ' 或 SSO' : ''} 验证后进入控制台。` }}</p>
                     <div v-if="passwordLoginEnabled">
                         <input
                             v-model="passwordInput"
@@ -5574,8 +5579,13 @@
                             <button @click="performLogin" class="solid-button flex-1">登录</button>
                         </div>
                     </div>
-                    <div v-if="passkeyAvailable" class="passkey-login-option">
+                    <div v-if="ssoError" role="alert" class="mt-6 rounded-[18px] border border-red-200 bg-red-50/80 px-4 py-3 text-sm leading-6 text-red-700">{{ ssoError }}</div>
+                    <div v-if="oidcEnabled" class="passkey-login-option">
                         <div class="passkey-login-option__rule"><span>或</span></div>
+                        <button @click="loginWithSso" class="ghost-button full-width-button">SSO 登录</button>
+                    </div>
+                    <div v-if="passkeyAvailable" class="passkey-login-option">
+                        <div v-if="!oidcEnabled" class="passkey-login-option__rule"><span>或</span></div>
                         <button v-if="passkeySupported" @click="loginWithPasskey" class="ghost-button full-width-button" :disabled="passkeyBusy">
                             {{ passkeyBusy ? '验证中...' : '使用 Passkey 登录' }}
                         </button>
@@ -6187,7 +6197,7 @@
                                         </div>
                                         <p v-if="!passkeySupported" class="settings-warning">{{ passkeySupportHint }}</p>
                                         <label class="settings-toggle">
-                                            <span><span>允许密码登录</span><span class="settings-hint">{{ config.password_login_enabled ? '开启后可使用管理员密码登录。' : '已关闭，登录时只能使用 Passkey。' }}</span></span>
+                                            <span><span>允许密码登录</span><span class="settings-hint">{{ config.password_login_enabled ? '开启后可使用管理员密码登录。' : `已关闭，登录时只能使用 Passkey${oidcEnabled ? ' 或 SSO' : ''}。` }}</span></span>
                                             <span class="switch-control"><input type="checkbox" v-model="config.password_login_enabled" :disabled="passkeyCount === 0"><span class="switch-slider"></span></span>
                                         </label>
                                         <p v-if="passkeyCount === 0" class="settings-warning">请先注册至少一个 Passkey，才能关闭密码登录。</p>
@@ -7892,6 +7902,8 @@
                 const passkeyCount = ref(0);
                 const passwordLoginEnabled = ref(true);
                 const passkeyBusy = ref(false);
+                const oidcEnabled = ref(false);
+                const ssoError = ref('');
                 const persistNavigationState = () => {
                     try {
                         window.sessionStorage.setItem(navigationStorageKey, JSON.stringify({
@@ -10468,6 +10480,27 @@
                     }
                 };
 
+                const loginWithSso = () => {
+                    window.location.assign('/oidc/login');
+                };
+
+                // The server only ever sends one of these codes back after a failed SSO login.
+                const readSsoError = () => {
+                    const url = new URL(window.location.href);
+                    const code = url.searchParams.get('sso_error');
+                    if (code === null) return;
+                    ssoError.value = new Map([
+                        ['setup', '系统尚未初始化，请先完成初始化。'],
+                        ['state', 'SSO 登录已过期或已失效，请重新登录。'],
+                        ['denied', 'SSO 服务拒绝了登录请求。'],
+                        ['unavailable', 'SSO 服务暂不可用，请稍后重试或使用其他方式登录。'],
+                        ['invalid', 'SSO 登录信息校验失败，请重试。'],
+                        ['forbidden', '该 SSO 账号没有登录权限。']
+                    ]).get(code) || 'SSO 登录失败，请重试。';
+                    url.searchParams.delete('sso_error');
+                    window.history.replaceState(window.history.state, '', url);
+                };
+
                 const performLogin = async () => {
                     if (!passwordLoginEnabled.value) {
                         openAlert('密码登录已关闭，请使用 Passkey 登录', 'error');
@@ -10557,6 +10590,7 @@
                         }
                         passkeyCount.value = Number(data.passkey_count || 0);
                         passkeyAvailable.value = !!data.passkey_enabled;
+                        oidcEnabled.value = !!data.oidc;
                         passwordLoginEnabled.value = data.password_login_enabled !== false;
                         config.value.AppBrand.name = data.brand?.name || defaultBrandName;
                         config.value.AppBrand.logo_url = data.brand?.logo_url || '';
@@ -10749,6 +10783,7 @@
                 onMounted(() => {
                     setupMobileNavScroll();
                     document.addEventListener('visibilitychange', startIpCheckVisit);
+                    readSsoError();
                     checkInitStatus();
                 });
 
@@ -10838,6 +10873,8 @@
                     passkeySupported,
                     passkeySupportHint,
                     passkeyBusy,
+                    oidcEnabled,
+                    ssoError,
                     manageFilter,
                     accountOptions,
                     passwordInput,
@@ -10963,6 +11000,7 @@
                     toggleAdmin,
                     performLogin,
                     loginWithPasskey,
+                    loginWithSso,
                     registerPasskey,
                     performSetup,
                     fetchStatusData,
