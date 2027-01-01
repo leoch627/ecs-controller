@@ -14,7 +14,7 @@
 - 定时开关机、停机保活和每月自动开机。
 - Telegram、邮件、接口回调（Webhook）通知和每日流量摘要，支持 Telegram 远程控制。
 - 每台机器单独设置解析名称，自动同步公网 IP（DDNS）；多台机器用同一个名称即自动轮询（负载均衡），实例到期或释放后自动删除指向旧 IP 的解析；支持阿里云、腾讯云 DNSPod、华为云、Cloudflare、AWS Route 53、NameSilo、Porkbun、GoDaddy、DigitalOcean。
-- 查看余额和消费账单，支持 Passkey 登录、自定义名称和 Logo。
+- 查看余额和消费账单，支持 Passkey 和 SSO（OIDC）登录、自定义名称和 Logo。
 - 加密数据备份与恢复；恢复前请阅读[当前限制](#备份与恢复)。
 
 ## 部署
@@ -279,6 +279,24 @@ WantedBy=multi-user.target
 注册和登录均使用证书有效的 HTTPS 域名，并始终使用注册时的域名。
 
 至少注册一个 Passkey 后才能关闭密码登录。关闭前请确认 Passkey 能正常登录，并保留管理员密码。
+
+## SSO 登录（OIDC）
+
+可选。用自建的 OpenID Connect 服务（如 Authelia）登录，密码和 Passkey 登录照常可用。在安装目录的 `.env` 中填写下面 5 项，再执行 `./deploy.sh`；任意一项为空时不启用，登录页也不显示“SSO 登录”。
+
+```bash
+OIDC_ISSUER=https://auth.example.com
+OIDC_CLIENT_ID=ecs-controller
+OIDC_CLIENT_SECRET=客户端密钥原文
+OIDC_REDIRECT_URL=https://ecs.example.com/oidc/callback
+OIDC_ALLOWED_USERS=alice,bob
+```
+
+- `OIDC_ISSUER` 必须是 https，并与服务端返回的 `issuer` 完全一致（包括末尾有没有 `/`）。
+- `OIDC_ALLOWED_USERS` 按 `preferred_username` 匹配，区分大小写，只有列出的用户能登录。
+- 在 OIDC 服务端登记的客户端：回调地址同 `OIDC_REDIRECT_URL`，scope 为 `openid profile`，认证方式 `client_secret_basic`，PKCE 用 `S256`，用户信息以普通 JSON 返回（不签名）。
+- 必须从 `OIDC_REDIRECT_URL` 所在的域名打开面板登录，并启用 `ECS_COOKIE_SECURE=1`。
+- 关闭密码登录仍然需要先注册 Passkey。面板的“退出管理”不会退出 OIDC 服务本身。
 
 ## 在线更新
 
